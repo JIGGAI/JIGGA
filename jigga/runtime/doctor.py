@@ -92,7 +92,10 @@ def _check_config(paths: JiggaPaths) -> Check:
         teams = load_teams(paths.teams)
     except Exception as exc:  # noqa: BLE001 — surface a load failure as a check, don't crash doctor
         return Check("config", FAIL, f"Could not load configs: {exc}")
-    problems = validate_configs(agents, teams)
+    from jigga.core.config import load_runtime_config
+    from jigga.runtime.validation import validate_runtime_config
+
+    problems = validate_runtime_config(load_runtime_config(paths.home)) + validate_configs(agents, teams)
     errors = [p for p in problems if is_error(p)]
     warns = [p for p in problems if not is_error(p)]
     n = len(agents)
@@ -217,6 +220,53 @@ def _check_agent_tools(paths: JiggaPaths) -> Check:
     shown = "; ".join(problems[:4]) + (f"; +{len(problems) - 4} more" if len(problems) > 4 else "")
     return Check("agent_tools", WARN, f"{len(problems)} grant(s) can't work: {shown}",
                  hint="`jigga agents tools <id>` shows the full picture per agent.")
+
+
+def _check_context_caps(paths: JiggaPaths) -> Check:
+    """Agents whose context pack loses content to the caps right now.
+
+    Clipping used to be silent: an authored AGENTS.md charter cut mid-rule at
+    the layer cap looked, from outside, exactly like one that fit. This assembles
+    each enabled agent's pack the way a private run would (read-only) and names
+    every agent + layer that is clipped or dropped, with the cap that did it.
+    """
+    from jigga.core.config import load_agents
+    from jigga.runtime.capabilities import CapabilityRegistry
+    from jigga.runtime.context_pack import preview_agent_context, resolve_context_limits
+    from jigga.runtime.disabled import disabled_agent_ids
+
+    try:
+        agents = load_agents(paths.agents)
+        registry = CapabilityRegistry.load(user_capabilities=paths.capabilities,
+                                           approvals_dir=paths.policies)
+        disabled = disabled_agent_ids(paths.home, paths.teams)
+    except Exception:  # noqa: BLE001
+        return Check("context_caps", WARN, "Could not load agents to measure their context")
+    problems: list[str] = []
+    measured = 0
+    for agent_id, agent in sorted(agents.items()):
+        if agent_id in disabled:
+            continue
+        try:
+            _text, _layers, stats = preview_agent_context(paths.home, agent, registry=registry)
+        except Exception as exc:  # noqa: BLE001 — one bad agent must not hide the rest
+            problems.append(f"{agent_id}: could not assemble ({exc})")
+            continue
+        measured += 1
+        limits = resolve_context_limits(paths.home, agent)
+        for layer in stats.clipped_layers():
+            if layer.dropped:
+                problems.append(f"{agent_id}:{layer.name} dropped ({layer.available} chars; "
+                                f"total cap {limits.total} spent)")
+            else:
+                problems.append(f"{agent_id}:{layer.name} clipped {layer.available}->{layer.included} "
+                                f"chars (cap {limits.layer(layer.name)})")
+    if not problems:
+        return Check("context_caps", OK, f"No context layer clipped across {measured} agent(s)")
+    shown = "; ".join(problems[:4]) + (f"; +{len(problems) - 4} more" if len(problems) > 4 else "")
+    return Check("context_caps", WARN, f"{len(problems)} context layer(s) clipped: {shown}",
+                 hint="`jigga agents context <id>` shows every layer; raise `context.layer_max_chars` "
+                      "/ `context.total_max_chars` in config.yaml (or the agent yaml), or trim the file.")
 
 
 def _check_capabilities(paths: JiggaPaths) -> Check:
@@ -554,6 +604,7 @@ def run_checks(paths: JiggaPaths, *, probe: bool = False) -> Report:
         report.checks.append(_check_default_agent(paths))
         report.checks.append(_check_model(paths, probe=probe))
         report.checks.append(_check_agent_tools(paths))
+        report.checks.append(_check_context_caps(paths))
         report.checks.append(_check_capabilities(paths))
         report.checks.append(_check_leases(paths))
         report.checks.append(_check_model_refs(paths))

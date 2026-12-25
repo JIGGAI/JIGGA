@@ -832,6 +832,13 @@ def build_parser() -> argparse.ArgumentParser:
         "tools", help="Show an agent's effective toolset — granted, registered, and permitted")
     agents_tools.add_argument("agent_id")
     agents_tools.add_argument("--json", action="store_true", dest="json_output")
+    agents_context = agents_sub.add_parser(
+        "context", help="Render an agent's context pack: per-layer raw vs included chars, caps, clipping")
+    agents_context.add_argument("agent_id")
+    agents_context.add_argument("--restricted", action="store_true",
+                                help="Assemble as a group/shared session (private layers withheld)")
+    agents_context.add_argument("--show", action="store_true", help="Also print the assembled text")
+    agents_context.add_argument("--json", action="store_true", dest="json_output")
     agents_files = agents_sub.add_parser("files", help="List an agent's identity files (required/optional/missing)")
     agents_files.add_argument("agent_id")
     agents_files.add_argument("--json", action="store_true", dest="json_output")
@@ -3128,6 +3135,34 @@ def _cmd_agents(args: argparse.Namespace) -> int:
             print(f"✓ Deleted agent {args.agent_id!r}  (backups: state/backups/)")
             if result.get("destaffed_recipe"):
                 print(f"  recipe member de-staffed (membership-only again): {result['destaffed_recipe']}")
+        return 0
+    if args.agents_command == "context":
+        from jigga.runtime.context_pack import preview_agent_context, resolve_context_limits
+
+        agent = load_agents(paths.agents).get(args.agent_id)
+        if agent is None:
+            print(f"! No such agent: {args.agent_id!r}")
+            return 1
+        text, _layers, stats = preview_agent_context(paths.home, agent, restricted=args.restricted)
+        limits = resolve_context_limits(paths.home, agent)
+        if args.json_output:
+            out = stats.to_dict()
+            out.update(agent=agent.id, caps={"total_max_chars": limits.total,
+                                             "layer_max_chars": limits.layers,
+                                             "default_layer_max_chars": limits.default_layer})
+            if args.show:
+                out["text"] = text
+            print_json(out)
+            return 0
+        print(f"{agent.id} — context pack: {stats.chars} chars (~{stats.tokens_est} tokens) "
+              f"of {limits.total} total cap; {stats.stable_chars} stable / {stats.volatile_chars} volatile\n")
+        print(f"  {'layer':<16}{'raw':>9}{'included':>10}{'cap':>8}  status")
+        for layer in stats.layers:
+            status = "DROPPED" if layer.dropped else ("CLIPPED" if layer.clipped else "ok")
+            print(f"  {layer.name:<16}{layer.available:>9}{layer.included:>10}"
+                  f"{limits.layer(layer.name):>8}  {status}")
+        if args.show:
+            print("\n" + text)
         return 0
     if args.agents_command == "tools":
         from jigga.runtime.capabilities import CapabilityRegistry

@@ -111,6 +111,10 @@ def report(logs_dir: Path, *, days: int = 7) -> dict[str, Any]:
             "mean": round(sum(tokens) / len(tokens)),
         },
         "hit_total_cap": {"runs": len(capped), "pct": round(100 * len(capped) / len(events), 1)},
+        # The cap the most recent run assembled under (events before caps were
+        # configurable don't carry it — the report then just says "the total cap").
+        "total_limit": next((int(d["total_limit"]) for d in reversed(details)
+                             if d.get("total_limit")), None),
         # The cache lever: stable layers are byte-identical across calls and so
         # are eligible for the provider's prompt cache; volatile bytes are
         # re-billed at full price every single call.
@@ -139,7 +143,9 @@ def render(data: dict[str, Any]) -> str:
     t = data["tokens_est"]
     lines.append(f"  tokens injected   p50 {t['p50']}   p95 {t['p95']}   max {t['max']}   mean {t['mean']}")
     cap = data["hit_total_cap"]
-    lines.append(f"  hit the 9k total cap   {cap['runs']} runs ({cap['pct']}%)")
+    limit = data.get("total_limit")
+    label = f"the {limit // 1000}k total cap" if limit else "the total cap"
+    lines.append(f"  hit {label}   {cap['runs']} runs ({cap['pct']}%)")
     split = data["cacheable_split"]
     lines.append(f"  prefix-cacheable   {split['stable_pct']}% of injected chars "
                  f"({split['stable_chars']} stable / {split['volatile_chars']} volatile)")

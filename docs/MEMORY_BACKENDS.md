@@ -288,7 +288,8 @@ what the caps took away, on the existing `agent.context.assembled` audit event.
 
 Measured per invocation: estimated tokens injected, per-layer available vs
 included characters, which layers were clipped by their own cap and which were
-dropped entirely once the 9,000-char total ran out, the stable/volatile split
+dropped entirely once the total ran out (9,000 chars when this was written;
+now `context.total_max_chars`, default 60,000 — see AGENT_TEAM_GUIDE "Context caps"), the stable/volatile split
 (the prefix-cache-eligible share), and how many pinned facts and team learnings
 existed versus how many the `_RECENT_FACTS` window let through.
 

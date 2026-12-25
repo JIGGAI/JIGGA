@@ -28,3 +28,7 @@ permissions:
     mode: allow|restricted|ask|deny
 workflows:
   - string
+context:                     # optional: per-agent context-pack caps (override config.yaml `context:`)
+  total_max_chars: integer   # >= 200; default 60000
+  layer_max_chars:           # >= 200 each; layer names: USER identity SOUL AGENTS TEAM lanes TOOLS
+    AGENTS: integer          #   skills MEMORY skills-active inbox recent shared-context

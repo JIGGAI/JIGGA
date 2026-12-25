@@ -84,7 +84,21 @@ def validate_agent(agent: AgentConfig) -> list[str]:
             err = validate_cron(cron)
             if err:
                 problems.append(f"agent {agent.id}: wake.schedules[{i}] {err}")
+    if getattr(agent, "context", None):
+        from jigga.runtime.context_pack import context_config_problems
+
+        problems.extend(context_config_problems(agent.context, where=f"agent {agent.id}"))
     return problems
+
+
+def validate_runtime_config(runtime_config: dict[str, Any] | None) -> list[str]:
+    """Problems in `~/.jigga/config.yaml` itself (today: the `context:` caps)."""
+    from jigga.runtime.context_pack import context_config_problems
+
+    config = runtime_config or {}
+    if not isinstance(config, dict):
+        return ["config.yaml: top level must be a mapping"]
+    return context_config_problems(config.get("context"), where="config.yaml")
 
 
 def validate_team(team: TeamConfig) -> list[str]:

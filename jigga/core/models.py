@@ -58,6 +58,10 @@ class AgentConfig:
     # catch-all for unrouted inbound and the human's direct assistant. At most
     # one agent sets this; resolve_default_agent picks it.
     default: bool = False
+    # Per-agent context-pack caps — same shape as `context:` in config.yaml
+    # (`total_max_chars`, `layer_max_chars: {AGENTS: …}`), overriding it for
+    # this agent only. See `context_pack.resolve_context_limits`.
+    context: dict[str, Any] = field(default_factory=dict)
     source: str | None = None
 
     @classmethod
