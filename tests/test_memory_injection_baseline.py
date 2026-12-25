@@ -68,17 +68,17 @@ def test_it_measures_what_it_injected(tmp_path: Path) -> None:
 
 
 def test_a_clipped_layer_reports_what_it_lost(tmp_path: Path) -> None:
-    # The number that matters is not "SOUL was included" but "SOUL had 9k chars
-    # and 1.5k of them reached the model".
+    # The number that matters is not "SOUL was included" but "SOUL had 30k chars
+    # and 20k of them reached the model".
     paths = init_runtime(tmp_path)
     agent = _setup(paths)
-    write_file(paths.home, "mt", "roles/writer/SOUL.md", "x" * 9000)
+    write_file(paths.home, "mt", "roles/writer/SOUL.md", "x" * 30000)
 
     _text, _layers, stats = _assemble(paths, agent)
 
     soul = next(layer for layer in stats.layers if layer.name == "SOUL")
-    assert soul.available >= 9000        # the body, plus its heading
-    assert soul.included < 2000          # the SOUL cap
+    assert soul.available >= 30000       # the body, plus its heading
+    assert soul.included < 20100         # the SOUL cap (+ heading and marker)
     assert soul.clipped is True
 
 

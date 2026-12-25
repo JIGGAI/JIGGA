@@ -30,10 +30,14 @@ session" rule; the `restricted_memory` flag is set on group/channel tasks):
     recent ★     today/yesterday daily logs + pinned/recent team facts + scoped memory
     shared-ctx   lead-curated plan + priorities
 
-Sizing follows the Hermes model (see docs research, 2026-06-04): a small fixed
-resident baseline with hard per-layer caps — recall beyond it goes through the
-zero-token `memory.search` tool (#96) — rather than per-message conditional
-stripping, which would thrash the provider prompt cache.
+Sizing: every layer has a per-layer character cap and the whole pack has a total
+cap; recall beyond them goes through the zero-token `memory.search` tool (#96)
+rather than per-message conditional stripping, which would thrash the provider
+prompt cache. The caps were 1.5k/9k chars in #86 (sized for small-context
+models) and clipped authored charters mid-rule; they are now modern defaults
+(AGENTS/SOUL 20k, total 60k — the OpenClaw bootstrap defaults) and
+configurable — `context:` in `~/.jigga/config.yaml`, overridable per agent by a
+`context:` block in the agent yaml. See `resolve_context_limits`.
 """
 
 from __future__ import annotations
@@ -50,28 +54,131 @@ from jigga.runtime.skills import activated_skills_layer, skills_summary_layer
 from jigga.runtime.team_memory import read_pinned, read_team_memory
 from jigga.runtime.workspaces import read_file
 
-_LAYER_LIMIT = 2000  # fallback for layers without a specific cap
-# Per-layer resident caps (chars; ~4 chars/token). Tightened per the Hermes
-# pattern: the always-resident slice stays small, everything else is one
-# `memory.search` call away. MEMORY.md's cap is enforced by nudge at >80%
-# (consolidate at write time) rather than surprise mid-thought truncation.
+_LAYER_LIMIT = 4000  # default for layers without a specific cap (lanes, skills, …)
+# Default per-layer resident caps (chars; ~4 chars/token). Authored identity
+# files (AGENTS charter, SOUL persona) get room for a real charter; the rest
+# stays modest so the resident slice is still a fraction of a modern context
+# window. MEMORY.md's cap is enforced by nudge at >80% (consolidate at write
+# time) rather than surprise mid-thought truncation. Every value — and the
+# total — is overridable; see `resolve_context_limits`.
 _LAYER_LIMITS = {
-    "USER": 1400,
-    "identity": 600,
-    "SOUL": 1500,
-    "AGENTS": 1500,
-    "TEAM": 1000,
-    "TOOLS": 1200,
-    "MEMORY": 1200,
-    "inbox": 1500,
-    "recent": 1200,
-    "shared-context": 1000,
+    "USER": 4000,
+    "identity": 2000,
+    "SOUL": 20000,
+    "AGENTS": 20000,
+    "TEAM": 6000,
+    "TOOLS": 6000,
+    "MEMORY": 6000,
+    "inbox": 4000,
+    "recent": 4000,
+    "shared-context": 4000,
 }
-_TOTAL_LIMIT = 9000
+_TOTAL_LIMIT = 60000
+# Every layer name the assembler can emit — the vocabulary `layer_max_chars`
+# keys are validated against.
+LAYER_NAMES = ("USER", "identity", "SOUL", "AGENTS", "TEAM", "lanes", "TOOLS", "skills",
+               "MEMORY", "skills-active", "inbox", "recent", "shared-context")
+# A cap below this cannot hold even a heading plus the truncation marker.
+MIN_CAP_CHARS = 200
 _RECENT_FACTS = 8
 # Everything above this marker is byte-stable across calls (provider prefix
 # caching covers it); everything below may change per day/run.
 VOLATILE_BOUNDARY = "<!-- context: stable layers above · volatile below -->"
+
+
+@dataclass(frozen=True)
+class ContextLimits:
+    """The caps one assembly runs under: per-layer and total, in characters."""
+
+    layers: dict[str, int]
+    total: int
+    default_layer: int = _LAYER_LIMIT
+
+    def layer(self, name: str) -> int:
+        return int(self.layers.get(name, self.default_layer))
+
+
+def _positive_int(value: Any) -> int | None:
+    if isinstance(value, bool):
+        return None
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return None
+    return number if number >= MIN_CAP_CHARS else None
+
+
+def _overlay(layers: dict[str, int], total: int, block: Any) -> tuple[dict[str, int], int]:
+    """Apply one `context:` block on top of (layers, total). Invalid values are
+    ignored here (the runtime must not crash a tick on a typo) — `jigga
+    validate` is where they are reported."""
+    if not isinstance(block, dict):
+        return layers, total
+    total = _positive_int(block.get("total_max_chars")) or total
+    per_layer = block.get("layer_max_chars")
+    if isinstance(per_layer, dict):
+        for name, value in per_layer.items():
+            cap = _positive_int(value)
+            if cap is not None and str(name) in LAYER_NAMES:
+                layers[str(name)] = cap
+    return layers, total
+
+
+def resolve_context_limits(home: Path | None, agent: AgentConfig | None = None) -> ContextLimits:
+    """Effective caps: built-in defaults ← `context:` in `~/.jigga/config.yaml`
+    ← the agent yaml's own `context:` block (most specific wins).
+
+        context:
+          total_max_chars: 60000
+          layer_max_chars: {AGENTS: 20000, SOUL: 20000, MEMORY: 6000}
+
+    Read from the module defaults at call time, so a test (or an embedding
+    caller) that patches `_TOTAL_LIMIT` / `_LAYER_LIMITS` still takes effect.
+    """
+    from jigga.core.config import load_runtime_config
+
+    layers = dict(_LAYER_LIMITS)
+    total = _TOTAL_LIMIT
+    if home is not None:
+        try:
+            runtime_config = load_runtime_config(Path(home))
+        except Exception:  # noqa: BLE001 — a broken config.yaml must not stop assembly
+            runtime_config = {}
+        layers, total = _overlay(layers, total, (runtime_config or {}).get("context"))
+    if agent is not None:
+        layers, total = _overlay(layers, total, getattr(agent, "context", None))
+    return ContextLimits(layers=layers, total=total)
+
+
+def context_config_problems(block: Any, *, where: str) -> list[str]:
+    """Validation for a `context:` block (config.yaml or an agent yaml), in the
+    `jigga validate` vocabulary: error strings, `warning:`-prefixed warnings."""
+    if block is None:
+        return []
+    if not isinstance(block, dict):
+        return [f"{where}: context must be a mapping, got {type(block).__name__}"]
+    problems: list[str] = []
+    known = {"total_max_chars", "layer_max_chars"}
+    for key in block:
+        if key not in known:
+            problems.append(f"warning: {where}: context.{key} is not a known key "
+                            f"({', '.join(sorted(known))})")
+    if "total_max_chars" in block and _positive_int(block["total_max_chars"]) is None:
+        problems.append(f"{where}: context.total_max_chars must be an integer >= {MIN_CAP_CHARS}, "
+                        f"got {block['total_max_chars']!r}")
+    per_layer = block.get("layer_max_chars")
+    if per_layer is not None:
+        if not isinstance(per_layer, dict):
+            problems.append(f"{where}: context.layer_max_chars must be a mapping of layer -> chars")
+        else:
+            for name, value in per_layer.items():
+                if str(name) not in LAYER_NAMES:
+                    problems.append(f"warning: {where}: context.layer_max_chars.{name} is not a "
+                                    f"context layer ({', '.join(LAYER_NAMES)})")
+                elif _positive_int(value) is None:
+                    problems.append(f"{where}: context.layer_max_chars.{name} must be an integer "
+                                    f">= {MIN_CAP_CHARS}, got {value!r}")
+    return problems
 
 
 @dataclass
@@ -108,6 +215,7 @@ class ContextStats:
     volatile_chars: int = 0     # below it — re-billed every call
     hit_total_cap: bool = False
     restricted: bool = False
+    total_limit: int = 0         # the total cap this assembly ran under
     layers: list[LayerStat] = field(default_factory=list)
     pinned_available: int = 0
     pinned_included: int = 0
@@ -121,6 +229,7 @@ class ContextStats:
             "stable_chars": self.stable_chars,
             "volatile_chars": self.volatile_chars,
             "hit_total_cap": self.hit_total_cap,
+            "total_limit": self.total_limit,
             "restricted": self.restricted,
             "pinned_available": self.pinned_available,
             "pinned_included": self.pinned_included,
@@ -130,6 +239,10 @@ class ContextStats:
             # under that key, and it is an existing contract worth not breaking.
             "layer_detail": [asdict(layer) for layer in self.layers],
         }
+
+    def clipped_layers(self) -> list[LayerStat]:
+        """Layers that lost content — clipped by a cap or dropped by the total."""
+        return [layer for layer in self.layers if layer.clipped or layer.dropped]
 
 
 def _clip(text: str, limit: int = _LAYER_LIMIT) -> str:
@@ -170,14 +283,15 @@ def _gen_agents(agent: AgentConfig, team_id: str, teams: dict[str, Any]) -> str:
 
 
 def _tools_layer(home: Path, team_id: str, member: str, agent: AgentConfig,
-                 registry: CapabilityRegistry) -> str:
+                 registry: CapabilityRegistry, limit: int = _LAYER_LIMIT) -> str:
     """The generated policy ALWAYS ships; an authored `roles/<id>/TOOLS.md`
     contributes usage NOTES on top — it must never blind the agent to its
     grants (the #78 failure mode)."""
     generated = _gen_tools(agent, registry)
     notes = read_file(home, team_id, f"roles/{member}/TOOLS.md")
     if notes and notes.strip():
-        return generated + "\n\n### Your tool notes\n" + _clip(notes)
+        room = max(MIN_CAP_CHARS, limit - len(generated) - 40)
+        return generated + "\n\n### Your tool notes\n" + _clip(notes, room)
     return generated
 
 
@@ -222,7 +336,8 @@ def _dated_memory(home: Path, team_id: str, member: str, today: date) -> str:
     return "\n\n".join(parts)
 
 
-def _curated_memory(home: Path, team_id: str, member: str) -> str | None:
+def _curated_memory(home: Path, team_id: str, member: str,
+                    limit: int | None = None) -> str | None:
     """The agent's own `roles/<id>/MEMORY.md` — STABLE layer (changes only when
     the agent deliberately curates it). At >80% of its resident cap, a usage
     nudge tells the agent to consolidate at write time — the Hermes pattern —
@@ -230,7 +345,8 @@ def _curated_memory(home: Path, team_id: str, member: str) -> str | None:
     role_mem = read_file(home, team_id, f"roles/{member}/MEMORY.md")
     if not role_mem or not role_mem.strip() or "(empty)" in role_mem:
         return None
-    limit = _LAYER_LIMITS["MEMORY"]
+    if limit is None:
+        limit = _LAYER_LIMITS["MEMORY"]
     usage = len(role_mem) / limit
     if usage <= 0.8:
         return _clip(role_mem, limit)
@@ -242,7 +358,8 @@ def _curated_memory(home: Path, team_id: str, member: str) -> str | None:
 
 
 def _recent_memory(home: Path, team_id: str, member: str, memory_context: dict[str, Any] | None,
-                   today: date, counts: dict[str, int] | None = None) -> str:
+                   today: date, counts: dict[str, int] | None = None,
+                   limit: int = _LAYER_LIMIT) -> str:
     """VOLATILE memory — changes per day/run, so it lives below the cache
     boundary: dated daily logs, pinned/recent team facts, scoped includes.
 
@@ -251,9 +368,12 @@ def _recent_memory(home: Path, team_id: str, member: str, memory_context: dict[s
     "is recency starving relevance" question, answerable only from both numbers.
     """
     parts: list[str] = []
+    # Sub-sections get half the layer each so one long daily log can't crowd
+    # the team facts out of the layer cap entirely.
+    part_limit = max(MIN_CAP_CHARS, limit // 2)
     dated = _dated_memory(home, team_id, member, today)
     if dated:
-        parts.append("### Recent daily log\n" + _clip(dated))
+        parts.append("### Recent daily log\n" + _clip(dated, part_limit))
     pinned = read_pinned(home, team_id)
     if counts is not None:
         counts["pinned_available"] = len(pinned)
@@ -268,7 +388,8 @@ def _recent_memory(home: Path, team_id: str, member: str, memory_context: dict[s
         parts.append("### Recent team learnings\n" + "\n".join(f"- {f.get('text', '')}" for f in facts[-_RECENT_FACTS:]))
     for inc in (memory_context or {}).get("included", []):
         if isinstance(inc, dict) and inc.get("content"):
-            parts.append(f"### Memory: {Path(str(inc.get('path'))).name}\n" + _clip(str(inc["content"])))
+            parts.append(f"### Memory: {Path(str(inc.get('path'))).name}\n"
+                         + _clip(str(inc["content"]), part_limit))
     return "\n\n".join(parts)
 
 
@@ -294,14 +415,17 @@ def _lanes_layer(team_id: str, teams: dict[str, Any]) -> str:
         return ""
 
 
-def _shared_context(home: Path, team_id: str) -> str:
+def _shared_context(home: Path, team_id: str, limit: int = _LAYER_LIMIT) -> str:
+    # Half the layer each: a long plan must not push the priorities past the
+    # layer cap (at the old 1k cap with 2k sub-clips, priorities never showed).
+    part_limit = max(MIN_CAP_CHARS, limit // 2 - 40)
     parts: list[str] = []
     plan = read_file(home, team_id, "notes/plan.md")
     if plan and plan.strip():
-        parts.append("### Plan (lead-curated)\n" + _clip(plan))
+        parts.append("### Plan (lead-curated)\n" + _clip(plan, part_limit))
     prio = read_file(home, team_id, "shared-context/priorities.md")
     if prio and prio.strip():
-        parts.append("### Priorities (lead-curated)\n" + _clip(prio))
+        parts.append("### Priorities (lead-curated)\n" + _clip(prio, part_limit))
     return "\n\n".join(parts)
 
 
@@ -315,6 +439,7 @@ def assemble_agent_context(
     restricted: bool = False,
     now: datetime | None = None,
     task_text: str | None = None,
+    limits: ContextLimits | None = None,
 ) -> tuple[str, list[str], ContextStats]:
     """Build the agent's system-prompt body from the context-pack layers. Returns
     (text, layers_loaded, stats). `restricted=True` (group/shared session) omits
@@ -328,6 +453,8 @@ def assemble_agent_context(
     home = Path(home)
     member = agent.id
     today = (now or datetime.now(timezone.utc)).date()
+    limits = limits or resolve_context_limits(home, agent)
+    total_limit = limits.total
     teams = load_teams(home / "teams")
     counts: dict[str, int] = {}
 
@@ -345,21 +472,26 @@ def assemble_agent_context(
         ("Your role on the team", authored(f"roles/{member}/AGENTS.md") or _gen_agents(agent, team_id, teams), "AGENTS", False, False),
         ("Team charter", authored("TEAM.md"), "TEAM", False, False),
         ("Your team's ticket board", _lanes_layer(team_id, teams), "lanes", False, False),
-        ("Your tools", _tools_layer(home, team_id, member, agent, registry), "TOOLS", False, False),
+        ("Your tools", _tools_layer(home, team_id, member, agent, registry, limits.layer("TOOLS")),
+         "TOOLS", False, False),
         ("Your skills", skills_summary_layer(registry, agent), "skills", False, False),
-        ("Your long-term memory", _curated_memory(home, team_id, member), "MEMORY", True, False),
+        ("Your long-term memory", _curated_memory(home, team_id, member, limits.layer("MEMORY")),
+         "MEMORY", True, False),
         # Trigger-matched skill instructions vary per task → below the volatile
         # boundary so they can't invalidate the provider's cached prefix.
         ("Activated skill instructions", activated_skills_layer(registry, agent, task_text),
          "skills-active", False, True),
         ("Your inbox", _inbox_layer(home, team_id, member), "inbox", True, True),
-        ("What you've done recently", _recent_memory(home, team_id, member, memory_context, today, counts), "recent", True, True),
-        ("Team shared context", _shared_context(home, team_id), "shared-context", False, True),
+        ("What you've done recently",
+         _recent_memory(home, team_id, member, memory_context, today, counts, limits.layer("recent")),
+         "recent", True, True),
+        ("Team shared context", _shared_context(home, team_id, limits.layer("shared-context")),
+         "shared-context", False, True),
     ]
 
     sections: list[str] = []
     loaded: list[str] = []
-    stats = ContextStats(restricted=restricted)
+    stats = ContextStats(restricted=restricted, total_limit=total_limit)
     total = 0
     boundary_emitted = False
     budget_spent = False
@@ -372,7 +504,7 @@ def assemble_agent_context(
         # (which is a rendered block) is comparable to it. Counting the heading
         # on one side only made a report read "1510 of 1390 chars included".
         raw = body.strip()
-        limit = _LAYER_LIMITS.get(name, _LAYER_LIMIT)
+        limit = limits.layer(name)
         available = len(f"## {title}\n") + len(raw)
         if budget_spent:
             # Recorded, not silently absent. The layers that lose this race are
@@ -392,9 +524,9 @@ def assemble_agent_context(
         # layer barely over its cap — `_clip` appends a "…(truncated)" marker,
         # so the clipped block can be LONGER than the original and report as
         # untouched. Ask the two questions directly instead.
-        budget_trimmed = total + len(block) > _TOTAL_LIMIT
+        budget_trimmed = total + len(block) > total_limit
         if budget_trimmed:
-            block = block[: max(0, _TOTAL_LIMIT - total)]
+            block = block[: max(0, total_limit - total)]
         sections.append(block)
         loaded.append(name)
         total += len(block)
@@ -406,7 +538,7 @@ def assemble_agent_context(
             stats.volatile_chars += len(block)
         else:
             stats.stable_chars += len(block)
-        if total >= _TOTAL_LIMIT:
+        if total >= total_limit:
             # Do not break: the remaining layers are counted as dropped above,
             # which is the number ticket 0272 exists to produce.
             budget_spent = True
@@ -418,3 +550,29 @@ def assemble_agent_context(
     stats.facts_available = counts.get("facts_available", 0)
     stats.facts_included = counts.get("facts_included", 0)
     return "\n\n".join(sections), loaded, stats
+
+
+def agent_workspace_id(home: Path, agent: AgentConfig) -> str:
+    """The workspace an agent's run binds to (first team, else its own) — the
+    read-only twin of `workspaces.ensure_agent_workspace`, which scaffolds."""
+    from jigga.runtime.workspaces import find_agent_teams
+
+    teams = find_agent_teams(Path(home) / "teams", agent.id)
+    return teams[0].id if teams else agent.id
+
+
+def preview_agent_context(home: Path, agent: AgentConfig, *,
+                          registry: CapabilityRegistry | None = None,
+                          restricted: bool = False) -> tuple[str, list[str], ContextStats]:
+    """Assemble `agent`'s context exactly as a private-session run would, without
+    running it or writing anything — for `jigga agents context` and doctor."""
+    from jigga.runtime.memory import build_context_package
+
+    home = Path(home)
+    if registry is None:
+        registry = CapabilityRegistry.load(user_capabilities=home / "capabilities",
+                                           approvals_dir=home / "policies")
+    memory_context = build_context_package(home / "memory", agent.memory_scope or "task_only")
+    return assemble_agent_context(home, agent, agent_workspace_id(home, agent),
+                                  registry=registry, memory_context=memory_context,
+                                  restricted=restricted)

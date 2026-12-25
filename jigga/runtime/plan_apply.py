@@ -108,7 +108,8 @@ def apply_runtime(paths: JiggaPaths, approve: bool = False) -> dict[str, Any]:
 
 
 def validate_runtime_configs(paths: JiggaPaths) -> dict[str, Any]:
-    from jigga.runtime.validation import validate_configs
+    from jigga.core.config import load_runtime_config
+    from jigga.runtime.validation import validate_configs, validate_runtime_config
 
     agents = load_agents(paths.agents)
     teams = load_teams(paths.teams)
@@ -120,5 +121,6 @@ def validate_runtime_configs(paths: JiggaPaths) -> dict[str, Any]:
         "memory_scopes": sorted(load_memory_scopes(paths.memory).keys()),
         # Fail-fast config checks (cron strings, routing.handoffs shape/members,
         # v2 workflow graphs).
-        "problems": validate_configs(agents, teams, workflows),
+        "problems": (validate_runtime_config(load_runtime_config(paths.home))
+                     + validate_configs(agents, teams, workflows)),
     }

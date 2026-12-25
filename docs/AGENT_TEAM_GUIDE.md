@@ -191,6 +191,37 @@ config; drop a `roles/<id>/AGENTS.md` or `TOOLS.md` to override. `USER.md` and
 skipped. **Privacy:** in a group/shared channel (`restricted_memory`), the private
 `USER.md` and `MEMORY.md` layers are withheld so personal context can't leak.
 
+#### Context caps (how much of each file the agent actually sees)
+Every layer has a character cap and the whole pack has a total cap. Defaults
+(chars; ~4 chars/token):
+
+| layer | default | layer | default |
+|---|---|---|---|
+| `AGENTS` (charter) | 20000 | `TOOLS` | 6000 |
+| `SOUL` | 20000 | `MEMORY` | 6000 |
+| `USER` | 4000 | `TEAM` | 6000 |
+| `identity` | 2000 | `inbox` / `recent` / `shared-context` | 4000 each |
+| anything else (`lanes`, `skills`, `skills-active`) | 4000 | **total** | **60000** |
+
+Override in `~/.jigga/config.yaml`, and per agent with the same block in the
+agent yaml (agent beats config, config beats defaults):
+
+```yaml
+context:
+  total_max_chars: 60000
+  layer_max_chars:
+    AGENTS: 20000
+    MEMORY: 8000
+```
+
+Values must be integers ≥ 200; `jigga validate` reports bad values (the runtime
+ignores them and keeps the default) and warns on unknown layer names. Stable
+layers stay above the prompt-cache boundary and volatile layers (inbox, recent
+logs, shared context) stay below it, so when the total runs out it is the
+volatile tail that is dropped. Clipping is never silent: `jigga doctor` warns
+with the agent and layer (`context_caps`), and `jigga agents context <id>`
+shows raw vs included chars per layer (`--show` prints the assembled text).
+
 ### Talking to one agent vs the team
 - **One agent:** assign it a task (a channel message routed to it, a schedule, or
   `jigga task create … --assignee <id>`).
