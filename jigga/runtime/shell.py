@@ -54,6 +54,7 @@ def shell_handler(step, _capability, resolved_input, _memory_context, runtime) -
         artifacts_dir=Path(runtime.home) / "runs" / "processes",
         timeout_seconds=timeout,
         apply=True,
+        home=Path(runtime.home),
     )
     result = {"source": "capability.shell", **{k: record[k] for k in (
         "id", "command", "cwd", "status", "returncode", "stdout", "stderr")
