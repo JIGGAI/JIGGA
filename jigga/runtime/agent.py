@@ -7,7 +7,7 @@ from typing import Any
 
 from jigga.core.config import default_permission_mode, load_agents, load_runtime_config
 from jigga.core.io import ensure_dir, write_json
-from jigga.core.models import AgentConfig, WorkflowStep
+from jigga.core.models import AgentConfig, WorkflowStep, now_iso
 from jigga.runtime.approvals import consume_if_approved, request_approval
 from jigga.runtime.audit import actor_context, append_event, current_trace_id, new_id, trace_context
 from jigga.runtime.channels import ADAPTERS
@@ -496,6 +496,85 @@ def run_agent(
         return _run_agent(home, logs_dir, tasks_dir, agents_dir, agent_id, dry_run_model)
 
 
+def _record_task_failure(home: Path, logs_dir: Path, tasks_dir: Path, task, loop: dict[str, Any],
+                         agent_id: str, run_id: str) -> tuple[str, dict[str, Any]]:
+    """Persist a structured failure on the task and decide whether to retry.
+
+    Returns (run_state, failure). A retryable failure (rate limit, network,
+    5xx) with attempts left becomes `pending` with `metadata.retry.next_retry_at`
+    — the task index hides it from the supervisor until then — instead of
+    `failed` plus a canned "try again" reply. Exhausted or non-retryable stays
+    `failed`, with the code, correlation id and next action on the task."""
+    from jigga.runtime import failures as _failures
+
+    result = loop.get("result")
+    halted = loop.get("halted")
+    fresh = find_task(tasks_dir, task.id) or task
+    metadata = dict(fresh.metadata or {})
+    retry = dict(metadata.get("retry") or {})
+    attempt = int(retry.get("attempts") or 0) + 1
+    if halted:
+        failure = _failures.build_failure(component="agent.loop", error_text=str(halted.get("reason")),
+                                          run_id=run_id, ticket_id=task.id, attempt=attempt,
+                                          policy=_failures.RetryPolicy(max_attempts=1))
+    else:
+        failure = _failures.build_failure(
+            component="agent.model", category=getattr(result, "error_category", None),
+            status=getattr(result, "error_status", None),
+            error_text=str(getattr(result, "error", None) or "model call failed"),
+            provider=getattr(result, "provider", None),
+            retry_after=getattr(result, "retry_after_seconds", None),
+            run_id=run_id, ticket_id=task.id, attempt=attempt,
+            policy=_failures.retry_policy(home),
+        )
+    record = failure.to_dict()
+    metadata["last_failure"] = record
+    retry.update({"attempts": attempt, "last_code": failure.code})
+    if failure.next_retry_at:
+        retry["next_retry_at"] = failure.next_retry_at
+        retry.pop("exhausted", None)
+        run_state = "pending"
+    else:
+        retry.pop("next_retry_at", None)
+        retry["exhausted"] = failure.code == _failures.RETRIES_EXHAUSTED
+        run_state = "failed"
+    metadata["retry"] = retry
+    # Durable first, then announced.
+    update_task(tasks_dir, task.id, metadata=metadata)
+    append_event(logs_dir, "task.failure.recorded", status="error", agent=agent_id, task_id=task.id,
+                 run_id=run_id, code=failure.code, retryable=failure.retryable, attempt=attempt,
+                 max_attempts=failure.max_attempts, provider=failure.provider,
+                 next_retry_at=failure.next_retry_at, detail=failure.detail)
+    if failure.next_retry_at:
+        append_event(logs_dir, "task.retry.scheduled", status="ask", agent=agent_id, task_id=task.id,
+                     run_id=run_id, code=failure.code, attempt=attempt, next_retry_at=failure.next_retry_at)
+    elif retry.get("exhausted"):
+        append_event(logs_dir, "task.retry.exhausted", status="error", agent=agent_id, task_id=task.id,
+                     run_id=run_id, attempts=attempt, next_action=failure.next_action)
+    return run_state, record
+
+
+def _apply_ticket_outcome_gated(home: Path, tasks_dir: Path, logs_dir: Path, task,
+                                agent_id: str, run_state: str):
+    """`_apply_ticket_outcome`, with the completion gate turned into a state.
+
+    A run that ends `completed` on a ticket that needs evidence it doesn't have
+    is not an error in the run — it is an INCOMPLETE ticket. Blocked, with the
+    missing items on it, never completed."""
+    from jigga.runtime.completion import CompletionEvidenceError
+
+    try:
+        return _apply_ticket_outcome(home, tasks_dir, logs_dir, task, agent_id, run_state)
+    except CompletionEvidenceError as exc:
+        fresh = find_task(tasks_dir, task.id) or task
+        metadata = dict(fresh.metadata or {})
+        metadata["completion"] = {"status": "incomplete", "missing": exc.missing,
+                                  "checked_at": now_iso(), "checked_by": agent_id}
+        append_event(logs_dir, "ticket.evidence.rejected", status="deny", agent=agent_id,
+                     task_id=task.id, missing=exc.missing)
+        return update_task(tasks_dir, task.id, state="blocked", metadata=metadata)
+
+
 def _apply_ticket_outcome(home: Path, tasks_dir: Path, logs_dir: Path, task,
                           agent_id: str, run_state: str):
     """Write the run's outcome onto the task.
@@ -663,9 +742,22 @@ def _run_agent(
             "halted": loop["halted"],
             "trace_id": current_trace_id(),
         }
+        run_state = loop["state"]
+        failure = None
+        if run_state == "failed":
+            run_state, failure = _record_task_failure(home, logs_dir, tasks_dir, task, loop, agent_id, run_id)
+            artifact["failure"] = failure
         write_json(run_dir / f"{task.id}.json", artifact)
-        resolved = _apply_ticket_outcome(home, tasks_dir, logs_dir, task, agent_id, loop["state"])
+        resolved = _apply_ticket_outcome_gated(home, tasks_dir, logs_dir, task, agent_id, run_state)
         processed.append(resolved.to_dict())
+        if failure is not None:
+            try:
+                from jigga.runtime.channel_listener import notify_task_failure
+
+                notify_task_failure(home, logs_dir, tasks_dir, resolved.id)
+            except Exception as exc:  # noqa: BLE001 — a notify fault is logged, never fatal to the run
+                append_event(logs_dir, "channel.failure_notify_error", status="error",
+                             task_id=task.id, error=str(exc))
 
         # What follows announces the TASK as finished — the audit events, the
         # workspace output, the daily breadcrumb, the inbox mark-read. Keying
@@ -702,15 +794,26 @@ def _run_agent(
             append_event(logs_dir, "task.needs_approval", status="ask", agent=agent_id, task_id=task.id,
                          run_id=run_id, reason=(loop["halted"] or {}).get("reason"))
 
+    # The run's own verdict. `agent.run.completed` used to be status ok no
+    # matter what its tasks did, so a run whose every task failed looked like
+    # a healthy one in the log the alarms read.
+    unfinished = [t["id"] for t in processed if t.get("state") in {"failed", "blocked"}]
+    retrying = [t["id"] for t in processed
+                if t.get("state") == "pending" and ((t.get("metadata") or {}).get("retry") or {}).get("next_retry_at")]
+    run_status = "failed" if unfinished and len(unfinished) == len(processed) else (
+        "partial" if unfinished or retrying else "ok")
     run_record = {
         "id": run_id,
         "agent_id": agent_id,
         "role": agent.role,
         "permission_mode": effective_mode,
+        "status": run_status,
         "processed_tasks": processed,
         "run_dir": str(run_dir),
         "trace_id": current_trace_id(),
     }
     write_json(run_dir / "run.json", run_record)
-    append_event(logs_dir, "agent.run.completed", agent=agent_id, run_id=run_id, task_count=len(processed))
+    append_event(logs_dir, "agent.run.completed", status="ok" if run_status == "ok" else "error",
+                 agent=agent_id, run_id=run_id, task_count=len(processed), run_status=run_status,
+                 failed_tasks=unfinished, retrying_tasks=retrying)
     return run_record

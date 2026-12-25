@@ -1,0 +1,75 @@
+# Sanitized copy of the live manifest at the time of trace_ac4c635ce213:
+# note `draft_with_model` is absent from `tools:`.
+id: engineering-team-dev
+name: Software Engineer
+role: Implements the ticket assigned to you. When the work is ready for QA, hand the
+  SAME ticket to engineering-team-test with tickets.handoff and a comment covering
+  what changed and how to verify it. Never create a new ticket for work you were handed.
+description: Engineer on the development team.
+model: profile:default
+memory_scope: manager_view
+tools:
+- filesystem.read_file
+- filesystem.write_file
+- filesystem.list_directory
+- filesystem.search_files
+- memory.search
+- memory.remember
+- task.assign
+- tickets.handoff
+- shell.run
+permissions:
+  network:
+    mode: ask
+  shell:
+    mode: restricted
+    allow:
+    - npm test*
+    - npm run *
+    - npm ci
+    - npm ci *
+    - npm install*
+    - node --test*
+    - node src/*
+    - node ./src/*
+    - node bin/*
+    - node ./bin/*
+    - node dist/*
+    - node index.js*
+    - node ./index.js*
+    - yarn test*
+    - yarn run *
+    - pnpm test*
+    - pnpm run *
+    - npx jest*
+    - npx vitest*
+    - npx tsc*
+    - npx eslint*
+    - pytest*
+    - python3 -m pytest*
+    - python -m pytest*
+    - python3 -m unittest*
+    - python3 src/*
+    - python3 ./src/*
+    - ruff check*
+    - make
+    - make *
+    - cargo test*
+    - cargo run*
+    - go test*
+    - go run *
+    - git status*
+    - git diff*
+    - git log*
+    - git show*
+    - ls*
+  filesystem:
+    allow:
+    - ~/Projects
+    deny:
+    - ~/.ssh
+    - ~/.aws
+    - ~/.jigga/secrets
+  tickets: move
+wake:
+  accepts_agent_requests: true

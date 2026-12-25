@@ -52,12 +52,15 @@ class ModelError(RuntimeError):
     category = "unknown"
 
     def __init__(self, message: str, *, provider: str | None = None, model: str | None = None,
-                 status: int | None = None, hint: str | None = None) -> None:
+                 status: int | None = None, hint: str | None = None,
+                 retry_after: float | None = None) -> None:
         super().__init__(f"{message} — {hint}" if hint else message)
         self.provider = provider
         self.model = model
         self.status = status
         self.hint = hint
+        # Seconds the provider asked us to wait (`Retry-After`), when it said.
+        self.retry_after = retry_after
 
 
 class ModelAuthError(ModelError):
@@ -85,6 +88,37 @@ class ModelProviderError(ModelError):
     """The provider answered, but with a non-auth, non-429 HTTP error."""
 
     category = "provider"
+
+
+class ModelTransportError(ModelError):
+    """The request never got an HTTP answer: DNS, connection reset, timeout.
+    Transient by nature, so it is retryable — unlike a provider's 4xx."""
+
+    category = "network"
+
+
+def _parse_retry_after(headers: Any) -> float | None:
+    """`Retry-After` as seconds (integer form). The HTTP-date form is rare from
+    model APIs and is treated as absent rather than guessed at."""
+    value = headers.get("Retry-After") if headers is not None else None
+    if value in (None, ""):
+        return None
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError):
+        return None
+    return seconds if seconds >= 0 else None
+
+
+def error_from_result(result: "ModelCallResult", *, context: str) -> ModelError:
+    """A typed exception for a failed `ModelCallResult`, so a caller that has to
+    raise (a workflow node) keeps the category and Retry-After instead of
+    collapsing everything into RuntimeError/`unknown`."""
+    classes = {"rate_limit": RateLimitError, "auth": ModelAuthError, "provider": ModelProviderError,
+               "response": ModelResponseError, "network": ModelTransportError}
+    cls = classes.get(result.error_category or "", ModelError)
+    return cls(f"{context}: {result.error}", provider=result.provider, model=result.model,
+               status=result.error_status, retry_after=result.retry_after_seconds)
 
 
 class ModelResponseError(ModelError):
@@ -183,6 +217,9 @@ class ModelCallResult:
     # "response", or "unknown" when nothing typed reached us. Only meaningful
     # when status == "error"; see ModelError. Assertion 12.
     error_category: str | None = None
+    # HTTP status and provider-requested wait for the last failure, when known.
+    error_status: int | None = None
+    retry_after_seconds: float | None = None
     fallback_used: bool = False
     # Non-empty → this is a tool-call turn; `content` may be empty. Empty →
     # `content` is the model's final answer.
@@ -357,8 +394,18 @@ def _call_openai_compatible(provider: ModelProviderConfig, request: ModelCallReq
                 provider=provider.id, model=model, status=exc.code,
                 hint=f"check that {provider.api_key_env} holds a valid key for {provider.id}",
             ) from exc
+        if exc.code == 429:
+            # Used to be a generic ModelProviderError: the circuit breaker never
+            # saw it, Retry-After was dropped, and the run record said
+            # `provider` for what was a temporary rate limit.
+            raise RateLimitError(f"{provider.id} rate-limited (HTTP 429)",
+                                 provider=provider.id, model=model, status=429,
+                                 retry_after=_parse_retry_after(getattr(exc, "headers", None))) from exc
         raise ModelProviderError(f"Model request failed: HTTP {exc.code}: {detail}",
                                  provider=provider.id, model=model, status=exc.code) from exc
+    except (urllib.error.URLError, TimeoutError, ConnectionError) as exc:
+        raise ModelTransportError(f"{provider.id} unreachable: {getattr(exc, 'reason', exc)}",
+                                  provider=provider.id, model=model) from exc
     message = data.get("choices", [{}])[0].get("message", {})
     tool_calls = _parse_tool_calls(message.get("tool_calls"))
     content = message.get("content")
@@ -585,7 +632,8 @@ def _call_chatgpt_oauth(provider: ModelProviderConfig, request: ModelCallRequest
                 continue
             if exc.code == 429:  # retries exhausted on a 429 → typed so the caller can break the circuit
                 raise RateLimitError("ChatGPT rate-limited (429), retries exhausted",
-                                     provider=provider.id, model=model, status=429) from exc
+                                     provider=provider.id, model=model, status=429,
+                                     retry_after=_parse_retry_after(getattr(exc, "headers", None))) from exc
             detail = exc.read().decode("utf-8", errors="replace")
             if exc.code in (401, 403):  # still rejected after a successful refresh → the grant is gone
                 raise ModelAuthError(
@@ -789,6 +837,8 @@ def call_model(home: Path, logs_dir: Path, request: ModelCallRequest) -> ModelCa
     # answer is the most recent one — the fallback's failure is what the caller
     # is actually stuck on. None only when no provider was reachable at all.
     last_category: str | None = None
+    last_status: int | None = None
+    last_retry_after: float | None = None
     for index, provider_id in enumerate(_provider_order(profile)):
         provider = providers.get(provider_id)
         if provider is None:
@@ -798,8 +848,15 @@ def call_model(home: Path, logs_dir: Path, request: ModelCallRequest) -> ModelCa
         # fall straight to the fallback instead of pinning a sustained cap.
         if provider.kind != "dry_run" and model_throttle.breaker_open(home, provider_id, now=time.time()):
             failures.append(f"{provider_id}: in rate-limit cooldown")
+            # Still a rate limit, and the cooldown says exactly when it lifts.
+            # Without this the call failed with no category at all, and a
+            # retrying workflow node read its 4th 429 as an internal error.
+            last_category = RateLimitError.category
+            last_status = 429
+            last_retry_after = model_throttle.cooldown_remaining(home, provider_id, now=time.time()) or None
             append_event(logs_dir, "model.rate_limited", status="ask", agent_id=request.agent_id,
-                         provider=provider_id, reason="cooldown")
+                         provider=provider_id, reason="cooldown", error_category=last_category,
+                         retry_after_seconds=last_retry_after)
             continue
         # Client-side min spacing (#83): don't let our own bursts trip the cap.
         # Only touches the throttle file when spacing is actually configured.
@@ -835,11 +892,14 @@ def call_model(home: Path, logs_dir: Path, request: ModelCallRequest) -> ModelCa
                                                       threshold=threshold, cooldown=cooldown)
             failures.append(f"{provider_id}: {exc}")
             last_category = exc.category
+            last_status, last_retry_after = exc.status, exc.retry_after
             append_event(logs_dir, "model.rate_limited", status="error", agent_id=request.agent_id,
-                         provider=provider_id, breaker_opened=opened)
+                         provider=provider_id, breaker_opened=opened, error_category=exc.category,
+                         retry_after_seconds=exc.retry_after)
         except ModelAuthError as exc:  # a dead credential gets its own alarm, then falls through (#85)
             failures.append(f"{provider_id}: {exc}")
             last_category = exc.category
+            last_status, last_retry_after = exc.status, None
             append_event(logs_dir, "model.auth.failed", status="error", agent_id=request.agent_id,
                          provider=provider_id, status_code=exc.status, hint=exc.hint, error=str(exc))
             append_event(logs_dir, "model.call.failed", status="error", agent_id=request.agent_id,
@@ -847,6 +907,8 @@ def call_model(home: Path, logs_dir: Path, request: ModelCallRequest) -> ModelCa
         except Exception as exc:  # provider fallback boundary
             failures.append(f"{provider_id}: {exc}")
             last_category = error_category(exc)
+            last_status = getattr(exc, "status", None)
+            last_retry_after = getattr(exc, "retry_after", None)
             append_event(logs_dir, "model.call.failed", status="error", agent_id=request.agent_id,
                          provider=provider_id, error_category=last_category, error=str(exc))
 
@@ -858,4 +920,6 @@ def call_model(home: Path, logs_dir: Path, request: ModelCallRequest) -> ModelCa
         dry_run=False,
         error="; ".join(failures) or "No model providers available",
         error_category=last_category,
+        error_status=last_status,
+        retry_after_seconds=last_retry_after,
     )

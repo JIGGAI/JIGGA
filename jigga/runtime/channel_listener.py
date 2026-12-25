@@ -276,34 +276,80 @@ def _ingest_once(
     return {"polled": polled, "created": created, "runs": runs}
 
 
-_FAILURE_REPLY = ("⚠️ I couldn't finish that just now (often a temporary rate limit). "
-                  "Please try again in a moment.")
+# Used only when a failed task carries no structured failure (an older record,
+# or a failure outside the model path). It does not guess a cause: this text
+# once told a user "often a temporary rate limit" for a permanent
+# `model_not_found`.
+_FAILURE_REPLY = "⚠️ I couldn't finish that. Please try again; if it keeps failing, check `jigga logs`."
+
+
+def channel_failure_text(failure: dict[str, Any] | None) -> str:
+    """The reply for a failed (or retry-scheduled) channel task: what kind of
+    failure, whether anything is being done about it, and the reference that
+    finds it in the logs. Built only from the structured record's safe fields —
+    never the raw provider error."""
+    if not failure:
+        return _FAILURE_REPLY
+    lead = "⚠️ I couldn't finish that yet." if failure.get("next_retry_at") else "⚠️ I couldn't finish that."
+    parts = [lead, str(failure.get("message") or "")]
+    if failure.get("next_retry_at"):
+        when = str(failure["next_retry_at"])[:19].replace("T", " ")
+        parts.append(f"I'll retry automatically at {when} UTC "
+                     f"(attempt {int(failure.get('attempt') or 1) + 1} of {failure.get('max_attempts')}).")
+    elif failure.get("retryable") or failure.get("code") == "retries_exhausted":
+        parts.append("Please try again in a few minutes.")
+    elif failure.get("code") == "internal_error":
+        parts.append("Please try again; if it keeps failing, share the reference below.")
+    elif failure.get("next_action"):
+        parts.append(str(failure["next_action"]))
+    ref = failure.get("trace_id") or failure.get("run_id") or failure.get("ticket_id")
+    if ref:
+        parts.append(f"Ref: {ref} [{failure.get('code')}]")
+    return " ".join(part for part in parts if part)
+
+
+def notify_task_failure(home: Path, logs_dir: Path, tasks_dir: Path, task_id: str | None) -> bool:
+    """Tell the chat a channel task failed (or is waiting to retry). Idempotent:
+    each failure attempt is announced once, whichever path gets there first."""
+    task = find_task(tasks_dir, task_id) if task_id else None
+    if task is None:
+        return False
+    meta = task.metadata or {}
+    channel, chat_id = meta.get("channel"), meta.get("chat_id")
+    if not channel or chat_id is None or channel not in ADAPTERS:
+        return False
+    failure = meta.get("last_failure")
+    retrying = task.state == "pending" and bool((meta.get("retry") or {}).get("next_retry_at"))
+    if task.state != "failed" and not retrying:
+        return False
+    marker = (f"{failure.get('code')}:{failure.get('attempt')}:{failure.get('created_at')}"
+              if failure else f"failed:{task.updated_at}")
+    if meta.get("failure_notified") == marker:
+        return False
+    try:
+        ADAPTERS[channel].send(home, conversation_id=chat_id, text=channel_failure_text(failure))
+    except Exception as exc:  # noqa: BLE001 — notify failure must not break ingest
+        append_event(logs_dir, "channel.failure_notify_error", status="error",
+                     task_id=task.id, error=str(exc), code=(failure or {}).get("code"))
+        return False
+    from jigga.runtime.tasks import update_task
+
+    update_task(tasks_dir, task.id, metadata={**meta, "failure_notified": marker})
+    append_event(logs_dir, "channel.failure_notified", channel=channel, task_id=task.id, chat_id=chat_id,
+                 code=(failure or {}).get("code"), retrying=retrying)
+    return True
 
 
 def _notify_failed_channel_tasks(
     home: Path, logs_dir: Path, tasks_dir: Path, created: list[dict[str, Any]]
 ) -> None:
     """After running channel-created tasks, send a short error reply for any that
-    ended up `failed` (e.g. the model was rate-limited), so the user gets
-    feedback instead of silence. The reply goes out via the channel adapter
-    directly (the bot's own token), so it isn't subject to the agent's tool/
-    network policy. Best-effort: a notify failure must not break ingest."""
+    ended up `failed` or waiting on a retry, so the user gets feedback instead
+    of silence. The reply goes out via the channel adapter directly (the bot's
+    own token), so it isn't subject to the agent's tool/network policy.
+    Best-effort and idempotent: the agent runtime usually announced it already."""
     for created_task in created:
-        meta = created_task.get("metadata") or {}
-        channel = meta.get("channel")
-        chat_id = meta.get("chat_id")
-        if not channel or chat_id is None or channel not in ADAPTERS:
-            continue
-        task = find_task(tasks_dir, created_task.get("id"))
-        if task is None or task.state != "failed":
-            continue
-        try:
-            ADAPTERS[channel].send(home, conversation_id=chat_id, text=_FAILURE_REPLY)
-            append_event(logs_dir, "channel.failure_notified", channel=channel,
-                         task_id=task.id, chat_id=chat_id)
-        except Exception as exc:  # noqa: BLE001 — notify failure must not break ingest
-            append_event(logs_dir, "channel.failure_notify_error", status="error",
-                         task_id=created_task.get("id"), error=str(exc))
+        notify_task_failure(home, logs_dir, tasks_dir, created_task.get("id"))
 
 
 def channel_listen(

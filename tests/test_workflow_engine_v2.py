@@ -151,13 +151,28 @@ def test_error_edge_takes_failure_branch_and_skips_success_branch(tmp_path: Path
 
 def test_unhandled_node_failure_fails_the_run(tmp_path: Path) -> None:
     paths = init_runtime(tmp_path, examples=True)
+    # A node that passes preflight and fails at runtime: a writeback outside
+    # workspaces/ is refused when it executes.
+    _write_workflow(paths, _dag("runtime_fail", nodes=[
+        {"id": "nope", "type": "writeback", "input": {"path": "/etc/jigga-nope", "value": "x"}},
+    ], edges=[]))
+    result = run_workflow(paths, "runtime_fail")
+    assert result["status"] == "failed"
+    assert result["nodes"]["nope"]["status"] == "failed"
+    assert "unhandled node failure: nope" in result["error"]
+
+
+def test_unregistered_action_is_blocked_before_any_node_runs(tmp_path: Path) -> None:
+    """Used to start the run and fail the node; preflight now refuses the run."""
+    paths = init_runtime(tmp_path, examples=True)
     _write_workflow(paths, _dag("no_cap", nodes=[
         {"id": "nope", "agent": AGENT, "action": "nothing.registered"},
     ], edges=[]))
     result = run_workflow(paths, "no_cap")
-    assert result["status"] == "failed"
-    assert result["nodes"]["nope"]["status"] == "failed"
-    assert "unhandled node failure: nope" in result["error"]
+    assert result["status"] == "blocked"
+    assert result["blocked"]["code"] == "capability_unavailable"
+    assert result["blocked"]["failed_step"] == "nope"
+    assert result["nodes"]["nope"]["status"] == "pending"   # never started
 
 
 def test_optional_node_failure_is_tolerated(tmp_path: Path) -> None:
