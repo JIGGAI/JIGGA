@@ -72,6 +72,12 @@ def breaker_open(home: Path, provider_id: str, *, now: float) -> bool:
     return cooldown_until is not None and now < float(cooldown_until)
 
 
+def cooldown_remaining(home: Path, provider_id: str, *, now: float) -> float:
+    """Seconds left on `provider_id`'s 429 cooldown (0 when closed)."""
+    cooldown_until = _load(home).get(provider_id, {}).get("cooldown_until")
+    return max(0.0, float(cooldown_until) - now) if cooldown_until is not None else 0.0
+
+
 def note_rate_limited(home: Path, provider_id: str, *, now: float, threshold: int, cooldown: float) -> bool:
     """Record a 429 for `provider_id`. After `threshold` consecutive 429s, open
     the breaker for `cooldown` seconds. Returns True if the breaker is now open."""

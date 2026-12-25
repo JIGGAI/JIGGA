@@ -143,8 +143,12 @@ def test_v2_dag_node_cannot_run_an_ungranted_action(tmp_path: Path) -> None:
         "edges": [],
     })
     record = run_workflow_v2(paths, load_workflows(paths.workflows)["dag"])
-    assert record["status"] == "failed"
-    assert "not granted" in record["nodes"]["write"]["error"]
+    # Refused at preflight: BLOCKED with the missing grant named, and the node
+    # never started (previously the run started and the node failed).
+    assert record["status"] == "blocked"
+    assert record["blocked"]["missing_capabilities"] == ["filesystem.write_file"]
+    assert "not granted" in record["blocked"]["reason"]
+    assert record["nodes"]["write"]["status"] == "pending"
     assert not target.exists()
 
 

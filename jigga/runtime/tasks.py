@@ -24,6 +24,27 @@ from jigga.core.models import Task, now_iso, validate_task_state
 from jigga.runtime.audit import new_id
 
 
+def _gate_state_change(tasks_dir: Path, task: Task, state: str) -> str:
+    """Every write of a task state goes through here.
+
+    Two rules, both learned the hard way: a state change must be a legal edge
+    of the lifecycle (`state_machine.TASK_TRANSITIONS` — nothing goes straight
+    from `failed` to `completed`), and a ticket that requires completion
+    evidence cannot become `completed` without it. A refusal raises; the
+    caller decides whether to downgrade (the agent runtime blocks the ticket)
+    or surface it (the CLI prints it)."""
+    from jigga.runtime import state_machine
+    from jigga.runtime.completion import CompletionEvidenceError, check_completion
+
+    state = validate_task_state(state)
+    state_machine.check("task", task.state, state)
+    if state == "completed" and task.state != "completed":
+        verdict = check_completion(task, Path(tasks_dir).parent / "teams")
+        if not verdict.ok:
+            raise CompletionEvidenceError(task.id, verdict.missing)
+    return state
+
+
 def create_task(
     tasks_dir: Path,
     title: str,
@@ -67,7 +88,7 @@ def tasks_for_agent(tasks_dir: Path, agent_id: str) -> list[Task]:
     index = _ensure_index(tasks_dir)
     matched: list[Task] = []
     for task_id, meta in index.items():
-        if meta.get("assignee") == agent_id and meta.get("state") == "pending":
+        if meta.get("assignee") == agent_id and meta.get("state") == "pending" and _due(meta):
             task = _load_task(tasks_dir, task_id)
             if task is not None:
                 matched.append(task)
@@ -91,7 +112,7 @@ def set_task_state(tasks_dir: Path, task_id: str, state: str) -> Task:
     task = find_task(tasks_dir, task_id)
     if task is None:
         raise ValueError(f"Task not found: {task_id}")
-    task.state = validate_task_state(state)
+    task.state = _gate_state_change(tasks_dir, task, state)
     task.updated_at = now_iso()
     write_task(tasks_dir, task)
     return task
@@ -138,12 +159,14 @@ def update_task(
         # "" clears the assignee; the CLI passes None to mean "leave alone".
         cleaned = None if assignee is None else str(assignee).strip()
         task.assignee = cleaned or None
+    if metadata is not _UNSET:
+        # Applied before the state gate so evidence written in the same update
+        # as the completion is what the gate sees.
+        task.metadata = dict(metadata) if metadata else {}
     if state is not _UNSET:
-        task.state = validate_task_state(state)
+        task.state = _gate_state_change(tasks_dir, task, str(state))
     if lane is not _UNSET:
         task.lane = None if lane is None else str(lane)
-    if metadata is not _UNSET:
-        task.metadata = dict(metadata) if metadata else {}
     task.updated_at = now_iso()
     write_task(tasks_dir, task)
     return task
@@ -153,7 +176,7 @@ def pending_summary(tasks_dir: Path) -> tuple[list[str], int]:
     """(sorted assignees with pending tasks, count of pending tasks), computed
     from the index alone — no task-file reads. For the supervisor tick."""
     index = _ensure_index(tasks_dir)
-    pending = [meta for meta in index.values() if meta.get("state") == "pending"]
+    pending = [meta for meta in index.values() if meta.get("state") == "pending" and _due(meta)]
     targets = sorted({meta["assignee"] for meta in pending if meta.get("assignee")})
     return targets, len(pending)
 
@@ -224,7 +247,19 @@ def _index_path(tasks_dir: Path) -> Path:
 
 
 def _index_entry(task: Task) -> dict:
-    return {"state": task.state, "assignee": task.assignee, "created_at": task.created_at}
+    entry = {"state": task.state, "assignee": task.assignee, "created_at": task.created_at}
+    # A task waiting out a retry backoff is pending but not yet due; the index
+    # carries the time so the supervisor doesn't wake its agent every tick.
+    not_before = ((task.metadata or {}).get("retry") or {}).get("next_retry_at")
+    if task.state == "pending" and not_before:
+        entry["not_before"] = not_before
+    return entry
+
+
+def _due(meta: dict) -> bool:
+    from jigga.runtime.failures import is_due
+
+    return is_due(meta.get("not_before"))
 
 
 def _load_task(tasks_dir: Path, task_id: str) -> Task | None:

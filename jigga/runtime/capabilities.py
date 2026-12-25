@@ -576,6 +576,11 @@ BUILTIN_CAPABILITY_DATA: list[dict[str, Any]] = [
             },
             "team.run": {
                 "team_id": {"type": "string", "required": True, "description": "Team to run."},
+                "description": {"type": "string",
+                                "description": "The brief: what the team should do and how done is "
+                                               "checked. Written onto the team's coordination ticket."},
+                "ticket": {"type": "string",
+                           "description": "Existing ticket id to work instead of creating a new one."},
             },
         },
         "handler": "runtime.team_orchestration",

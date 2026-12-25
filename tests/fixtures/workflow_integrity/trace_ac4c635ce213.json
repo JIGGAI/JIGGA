@@ -1,0 +1,244 @@
+{
+  "_comment": "Sanitized excerpt of the live incident (trace_ac4c635ce213, 2026-12-21). run_dir paths replaced; chat ids, usernames, and message text removed. Kept as the before-state the regression tests assert against.",
+  "events": [
+    {
+      "actor": "agent:chief",
+      "details": {
+        "handoff_count": 4,
+        "run_id": "team_run_0862dc6ebcf3",
+        "team": "engineering-team",
+        "trace_id": "trace_ac4c635ce213"
+      },
+      "status": "ok",
+      "time": "2026-12-21T22:05:27.777987+00:00",
+      "type": "team.run.started"
+    },
+    {
+      "actor": "agent:chief",
+      "details": {
+        "assignee": "engineering-team-lead",
+        "run_id": "team_run_0862dc6ebcf3",
+        "task_id": "task_c2377f645441",
+        "team": "engineering-team",
+        "trace_id": "trace_ac4c635ce213"
+      },
+      "status": "ok",
+      "time": "2026-12-21T22:05:27.787795+00:00",
+      "type": "team.task_created"
+    },
+    {
+      "actor": "workflow:ship_a_change",
+      "details": {
+        "engine": "v2",
+        "run_id": "workflow_run_03013b52a45a",
+        "trace_id": "trace_ac4c635ce213",
+        "workflow": "ship_a_change"
+      },
+      "status": "ok",
+      "time": "2026-12-21T22:05:27.826906+00:00",
+      "type": "workflow.run.started"
+    },
+    {
+      "actor": "workflow:ship_a_change",
+      "details": {
+        "error": "Action 'draft_with_model' is not granted to agent 'engineering-team-dev'. Add it under `tools:` in agents/engineering-team-dev.yaml to allow it.",
+        "node": "summarize_change",
+        "run_id": "workflow_run_03013b52a45a",
+        "trace_id": "trace_ac4c635ce213",
+        "workflow": "ship_a_change"
+      },
+      "status": "failed",
+      "time": "2026-12-21T22:05:27.866116+00:00",
+      "type": "workflow.node.failed"
+    },
+    {
+      "actor": "workflow:ship_a_change",
+      "details": {
+        "node": "qa_verdict",
+        "run_id": "workflow_run_03013b52a45a",
+        "trace_id": "trace_ac4c635ce213",
+        "workflow": "ship_a_change"
+      },
+      "status": "ok",
+      "time": "2026-12-21T22:05:27.866415+00:00",
+      "type": "workflow.node.skipped"
+    },
+    {
+      "actor": "agent:chief",
+      "details": {
+        "run_id": "team_run_0862dc6ebcf3",
+        "team": "engineering-team",
+        "trace_id": "trace_ac4c635ce213"
+      },
+      "status": "ok",
+      "time": "2026-12-21T22:05:27.866948+00:00",
+      "type": "team.run.completed"
+    },
+    {
+      "actor": "workflow:ship_a_change",
+      "details": {
+        "node": "approve_pr",
+        "run_id": "workflow_run_03013b52a45a",
+        "trace_id": "trace_ac4c635ce213",
+        "workflow": "ship_a_change"
+      },
+      "status": "ok",
+      "time": "2026-12-21T22:05:35.576035+00:00",
+      "type": "workflow.node.skipped"
+    },
+    {
+      "actor": "workflow:ship_a_change",
+      "details": {
+        "node": "record",
+        "run_id": "workflow_run_03013b52a45a",
+        "trace_id": "trace_ac4c635ce213",
+        "workflow": "ship_a_change"
+      },
+      "status": "ok",
+      "time": "2026-12-21T22:06:13.201136+00:00",
+      "type": "workflow.node.skipped"
+    },
+    {
+      "actor": "workflow:ship_a_change",
+      "details": {
+        "nodes": [
+          "summarize_change"
+        ],
+        "run_id": "workflow_run_03013b52a45a",
+        "trace_id": "trace_ac4c635ce213",
+        "workflow": "ship_a_change"
+      },
+      "status": "failed",
+      "time": "2026-12-21T22:06:13.201541+00:00",
+      "type": "workflow.run.failed"
+    }
+  ],
+  "team_run": {
+    "created_tasks": [
+      {
+        "assignee": "engineering-team-lead",
+        "created_at": "2026-12-21T22:05:27.787171+00:00",
+        "description": "Created by team runtime team_run_0862dc6ebcf3.",
+        "id": "task_c2377f645441",
+        "lane": "backlog",
+        "metadata": {
+          "handoffs": [
+            {
+              "from": "engineering-team-dev",
+              "to": "engineering-team-test",
+              "when": "ready_for_qa"
+            },
+            {
+              "from": "engineering-team-devops",
+              "to": "engineering-team-test",
+              "when": "ready_for_qa"
+            },
+            {
+              "from": "engineering-team-test",
+              "to": "engineering-team-lead",
+              "when": "qa_passed"
+            },
+            {
+              "from": "engineering-team-test",
+              "to": "engineering-team-dev",
+              "when": "qa_failed"
+            }
+          ],
+          "run_id": "team_run_0862dc6ebcf3",
+          "team_id": "engineering-team"
+        },
+        "state": "pending",
+        "title": "Team engineering-team coordination task",
+        "updated_at": "2026-12-21T22:05:27.787181+00:00",
+        "workflow_id": null
+      }
+    ],
+    "handoffs": [
+      {
+        "from": "engineering-team-dev",
+        "to": "engineering-team-test",
+        "when": "ready_for_qa"
+      },
+      {
+        "from": "engineering-team-devops",
+        "to": "engineering-team-test",
+        "when": "ready_for_qa"
+      },
+      {
+        "from": "engineering-team-test",
+        "to": "engineering-team-lead",
+        "when": "qa_passed"
+      },
+      {
+        "from": "engineering-team-test",
+        "to": "engineering-team-dev",
+        "when": "qa_failed"
+      }
+    ],
+    "id": "team_run_0862dc6ebcf3",
+    "run_dir": "<JIGGA_HOME>/runs/teams/engineering-team/team_run_0862dc6ebcf3",
+    "team_id": "engineering-team",
+    "workflow_runs": [
+      {
+        "completed_at": null,
+        "created_at": "2026-12-21T22:05:27.826736+00:00",
+        "engine": "v2",
+        "id": "workflow_run_03013b52a45a",
+        "nodes": {
+          "approve_pr": {
+            "status": "pending"
+          },
+          "qa_verdict": {
+            "status": "skipped"
+          },
+          "record": {
+            "status": "pending"
+          },
+          "summarize_change": {
+            "completed_at": "2026-12-21T22:05:27.866021+00:00",
+            "error": "Action 'draft_with_model' is not granted to agent 'engineering-team-dev'. Add it under `tools:` in agents/engineering-team-dev.yaml to allow it.",
+            "status": "failed"
+          }
+        },
+        "outputs": {},
+        "run_dir": "<JIGGA_HOME>/runs/workflows/ship_a_change/workflow_run_03013b52a45a",
+        "status": "running",
+        "trace_id": "trace_ac4c635ce213",
+        "trigger": {},
+        "updated_at": "2026-12-21T22:05:27.866573+00:00",
+        "workflow_id": "ship_a_change"
+      }
+    ]
+  },
+  "workflow_run": {
+    "artifacts": [],
+    "completed_at": "2026-12-21T22:06:13.201489+00:00",
+    "created_at": "2026-12-21T22:05:27.826736+00:00",
+    "engine": "v2",
+    "error": "unhandled node failure: summarize_change",
+    "id": "workflow_run_03013b52a45a",
+    "nodes": {
+      "approve_pr": {
+        "status": "skipped"
+      },
+      "qa_verdict": {
+        "status": "skipped"
+      },
+      "record": {
+        "status": "skipped"
+      },
+      "summarize_change": {
+        "completed_at": "2026-12-21T22:05:27.866021+00:00",
+        "error": "Action 'draft_with_model' is not granted to agent 'engineering-team-dev'. Add it under `tools:` in agents/engineering-team-dev.yaml to allow it.",
+        "status": "failed"
+      }
+    },
+    "outputs": {},
+    "run_dir": "<JIGGA_HOME>/runs/workflows/ship_a_change/workflow_run_03013b52a45a",
+    "status": "failed",
+    "trace_id": "trace_ac4c635ce213",
+    "trigger": {},
+    "updated_at": "2026-12-21T22:06:13.201594+00:00",
+    "workflow_id": "ship_a_change"
+  }
+}

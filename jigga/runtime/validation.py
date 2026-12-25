@@ -164,6 +164,17 @@ def validate_configs(
             from jigga.runtime.workflow_engine import validate_graph
 
             problems.extend(f"workflow {workflow.id}: {problem}" for problem in validate_graph(workflow))
+        if agents and (getattr(workflow, "nodes", None) or getattr(workflow, "steps", None)):
+            # The run-time preflight, at authoring time: a workflow whose agent
+            # lacks a step's grant will be refused when it runs. A warning, not
+            # an error — the grant may be added after the workflow is written.
+            from jigga.runtime.preflight import preflight_workflow
+
+            verdict = preflight_workflow(workflow, agents, None, check_inputs=False)
+            for violation in verdict["violations"]:
+                if violation["code"] == "capability_missing":
+                    problems.append(f"warning: workflow {workflow.id}: step {violation['step']}: "
+                                    f"{violation['reason']}")
     return problems
 
 

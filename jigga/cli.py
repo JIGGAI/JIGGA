@@ -566,6 +566,9 @@ def build_parser() -> argparse.ArgumentParser:
     workflow_plan.add_argument("--json", action="store_true", dest="json_output")
     workflow_run = workflow_sub.add_parser("run")
     workflow_run.add_argument("workflow_id")
+    workflow_run.add_argument("--ticket", help="Ticket/task id this run works (exposed as ${trigger.ticket})")
+    workflow_run.add_argument("--input", action="append", default=[], metavar="KEY=VALUE",
+                              help="Run input exposed as ${trigger.KEY} (repeatable)")
     workflow_suggest = workflow_sub.add_parser("suggest")
     workflow_suggest.add_argument("--min-count", type=int, default=2)
     workflow_suggestions = workflow_sub.add_parser(
@@ -976,6 +979,8 @@ def build_parser() -> argparse.ArgumentParser:
     team_ws.add_argument("team_id")
     team_ws.add_argument("--json", action="store_true", dest="json_output")
     team_run.add_argument("team_id")
+    team_run.add_argument("--brief", help="What the team should do; carried onto the coordination ticket")
+    team_run.add_argument("--ticket", help="Existing ticket the team run works (no new ticket is created)")
 
     workspace = sub.add_parser("workspace", help="Manage shared workspaces (housekeeping)")
     workspace_sub = workspace.add_subparsers(dest="workspace_command", required=True)
@@ -1983,15 +1988,29 @@ def _cmd_workflow(args: argparse.Namespace) -> int:
         with _manual_execution_lock(paths, f"running workflow {args.workflow_id!r}") as acquired:
             if not acquired:
                 return 1
-            print_json(
-                run_workflow(
-                    paths,
-                    args.workflow_id,
-                    project_capabilities=project_capabilities_dir(
-                        resolve_project_root(args.project)
-                    ),
-                )
+            trigger: dict[str, Any] = {}
+            for item in args.input or []:
+                key, sep, value = item.partition("=")
+                if not sep or not key.strip():
+                    print(f"! --input expects KEY=VALUE, got {item!r}")
+                    return 2
+                trigger[key.strip()] = value
+            if args.ticket:
+                trigger["ticket"] = args.ticket
+                trigger.setdefault("task_id", args.ticket)
+            result = run_workflow(
+                paths,
+                args.workflow_id,
+                project_capabilities=project_capabilities_dir(
+                    resolve_project_root(args.project)
+                ),
+                **({"trigger": trigger} if trigger else {}),
             )
+            print_json(result)
+            # A run that did not finish is not a success, and the exit code is
+            # what scripts and CI read.
+            if result.get("status") in {"failed", "blocked"}:
+                return 1
     elif args.workflow_command == "suggest":
         from jigga.core.config import resolve_default_agent
 
@@ -2069,12 +2088,12 @@ def _cmd_workflow(args: argparse.Namespace) -> int:
         else:
             print(f"✓ {'created' if result['created'] else 'saved'} {result['path']}")
     elif args.workflow_command == "resume":
-        from jigga.runtime.workflow_engine import advance_run, load_run
+        from jigga.runtime.workflow_engine import resume_run
 
-        record = load_run(paths, args.run_id)
-        if record is None:
-            raise ValueError(f"Run not found: {args.run_id}")
-        print_json(advance_run(paths, record))
+        record = resume_run(paths, args.run_id)
+        print_json(record)
+        if record.get("status") in {"failed", "blocked"}:
+            return 1
     return 0
 
 
@@ -2718,8 +2737,13 @@ def _cmd_team(args: argparse.Namespace) -> int:
         with _manual_execution_lock(paths, f"running team {args.team_id!r}") as acquired:
             if not acquired:
                 return 1
-            print_json(run_team(paths, args.team_id))
-        return 0
+            record = run_team(paths, args.team_id, brief=args.brief, ticket_id=args.ticket)
+            print_json(record)
+        # Exit 0 only when every workflow the team ran completed; 3 when work is
+        # still in flight (parked for approval, or waiting out a retry); 1 when
+        # anything failed or was blocked. A failed run must not look like success.
+        status = record.get("status")
+        return 0 if status == "completed" else 3 if status in {"awaiting_approval", "in_progress"} else 1
     if args.team_command == "handoff":
         created = fire_handoffs(
             paths.home, paths.logs, paths.tasks, paths.teams,

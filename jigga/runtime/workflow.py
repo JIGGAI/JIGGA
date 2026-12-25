@@ -322,9 +322,29 @@ def _run_workflow(
             sessions_dir=home / "sessions",
         )
         append_event(logs_dir, "workflow.step.started", workflow=workflow_id, run_id=run_id, step=step.id, agent=step.agent)
-        output, artifact = execute_step(
-            step, run_dir, outputs, memory_context, runtime, registry, logs_dir, workflow_id, run_id
-        )
+        try:
+            output, artifact = execute_step(
+                step, run_dir, outputs, memory_context, runtime, registry, logs_dir, workflow_id, run_id
+            )
+        except Exception as exc:
+            # A v1 step that raised used to leave `workflow.run.started` with no
+            # run record and no terminal event — the run simply vanished. Persist
+            # the failure, announce it, then let the caller see the exception.
+            from jigga.runtime.failures import build_failure
+
+            failure = build_failure(exc, component="workflow.step", run_id=run_id, node=step.id)
+            failure.trace_id = failure.trace_id or current_trace_id()
+            write_json(run_dir / "run.json", {
+                "id": run_id, "workflow_id": workflow_id, "engine": "v1", "status": "failed",
+                "started_at": started_at, "completed_at": now_iso(), "run_dir": str(run_dir),
+                "outputs": outputs, "failed_step": step.id, "error": failure.detail,
+                "failures": [failure.to_dict()], "trace_id": current_trace_id(),
+            })
+            append_event(logs_dir, "workflow.step.failed", status="failed", workflow=workflow_id,
+                         run_id=run_id, step=step.id, code=failure.code, error=failure.detail)
+            append_event(logs_dir, "workflow.run.failed", status="failed", workflow=workflow_id,
+                         run_id=run_id, step=step.id, code=failure.code)
+            raise
         register_outputs(outputs, step, output)
         append_event(
             logs_dir,

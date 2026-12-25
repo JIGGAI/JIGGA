@@ -118,3 +118,68 @@ run status is never changed — a parked run is still legitimately parked.
   `jigga workflow runs --json`).
 - v1 `on_fail` on linear steps stays unenforced; recipes should migrate to v2
   error edges when they need it.
+
+## Integrity gates (preflight, retry, evidence)
+
+Added after the systems-audit incident `trace_ac4c635ce213`; gaps that remain are
+tracked in [`incomplete-features.md`](incomplete-features.md).
+
+**Preflight.** Before any node runs, every action the workflow will invoke is
+checked against its agent's `tools:` grants, plus any `inputs:` declared
+`required: true` against the run's trigger. A violation persists the run as
+`blocked` with a structured `blocked` record (`code`, `workflow_id`, `run_id`,
+`trace_id`, `agent_id`, `missing_capabilities`, `failed_step`, `remediation`,
+`blocked_at`, `next_action`) and emits `workflow.preflight.rejected`. Nothing
+executes. Fix the grant, then `jigga workflow resume <run_id>`. Optional steps
+only warn. `jigga validate` reports the same grant gaps as warnings.
+
+**Retries.** A node failure is classified (`runtime/failures.py`) into a stable
+code. Retryable codes (`rate_limited`, `network_transient`,
+`provider_unavailable`) park the node in `retry_wait` with `next_retry_at`
+(exponential backoff with jitter, never sooner than the provider's
+`Retry-After`); the supervisor heartbeat retries it when due. Every attempt is
+appended to the run's `failures` list before its event is written. When attempts
+run out the run becomes `blocked` with a `checkpoint` (completed nodes keep
+their outputs) and `jigga workflow resume` restarts from the stuck node.
+Non-retryable failures fail the node as before.
+
+```yaml
+# config.yaml
+retry:
+  max_attempts: 4      # first try + 3 retries
+  base_seconds: 5
+  cap_seconds: 300
+```
+
+**Lifecycle.** Run/node/task transitions are tables in `runtime/state_machine.py`.
+`completed`/`failed` runs are terminal (`resume` refuses them); a failed node
+never becomes `done`, and a late result for a node something else already
+resolved is dropped (`workflow.node.late_result_ignored`).
+
+**Edges.** Unquoted `on:` in YAML parses as boolean `true`; the engine now reads
+that key too, so `{from: a, to: b, on: error}` is an error edge as written.
+
+**Team runs.** `team.run` / `jigga team run --brief … [--ticket …]` carries the
+brief onto the coordination ticket and passes `ticket`, `task_id`, `brief` as the
+workflow trigger. The team record's `status` is the worst of its workflow runs
+(`completed` only if all completed); `jigga team run` exits 0 / 3 (in flight) /
+1 (failed or blocked).
+
+**Tickets.** On a team with `policies.completion.require_evidence: true` (or a
+ticket with `metadata.kind: code_change`), `tickets.close` requires
+`evidence` — branch, pushed `commit_sha`, `tests {command, result}`,
+`qa {outcome: pass, evidence}`, `pr_url` — and stamps the lead's acceptance.
+Missing items leave the ticket where it is with `metadata.completion.status:
+incomplete`. Handoffs accept the same `evidence` and an `idempotency_key`;
+loop ceilings are configurable:
+
+```yaml
+# config.yaml (or a team's policies.tickets)
+tickets:
+  max_pair_handoffs: 6   # same two agents, before escalating to the lead
+  max_handoffs: 24       # total for one ticket, before blocking
+```
+
+An escalated ticket keeps its lane (it never enters the QA-passed lane), records
+`metadata.escalation` (owner, reason, last evidence, next action), and cannot be
+closed until the owner hands it on.

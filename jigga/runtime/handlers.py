@@ -14,7 +14,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-from jigga.core.models import AgentConfig, WorkflowStep
+from jigga.core.models import AgentConfig, Task, WorkflowStep, now_iso
 from jigga.runtime.audit import append_event
 from jigga.runtime.capabilities import CapabilityManifest
 from jigga.runtime.channels import ADAPTERS, owner_conversation
@@ -149,7 +149,14 @@ def _team_orchestration_handler(
         team_id = payload.get("team_id") or payload.get("team")
         if not team_id:
             raise ValueError("team.run requires a 'team_id'")
-        return run_team(get_paths(home), str(team_id))
+        # The request itself. It used to be dropped here — `team.run` read only
+        # the team id, so the chief's brief (the whole point of the call) never
+        # reached the ticket and the team worked an empty coordination task.
+        brief = payload.get("brief") or payload.get("description") or payload.get("request")
+        ticket = payload.get("ticket") or payload.get("task_id")
+        return run_team(get_paths(home), str(team_id),
+                        brief=str(brief) if brief else None,
+                        ticket_id=str(ticket) if ticket else None)
     if step.action == "task.assign":
         assignee = payload.get("assignee") or payload.get("agent")
         title = payload.get("title")
@@ -438,40 +445,121 @@ def _tickets_handler(
 
         _team_id, team = team_for_task(teams_dir, task)
 
+        from jigga.runtime.completion import merge_evidence
+        from jigga.runtime.decompose import _lead_of
+        from jigga.runtime.handoff_loop import (
+            evaluate_handoff_loop,
+            handoff_idempotency_key,
+            handoff_limits,
+            pair_key,
+        )
+
+        lead = _lead_of(team)
+        metadata = dict(task.metadata or {})
+
+        # A ticket the loop guard blocked stays blocked until its owner (the
+        # lead) or a person moves it. Letting either looping agent hand it on
+        # again would unblock it by the very loop that blocked it.
+        open_escalation = metadata.get("escalation") or {}
+        if (task.state == "blocked" and open_escalation.get("open")
+                and open_escalation.get("status") == "blocked"
+                and actor is not None and actor != open_escalation.get("owner")):
+            append_event(runtime.logs_dir, "ticket.handoff.refused", status="deny", agent=actor,
+                         task_id=task.id, to=assignee, reason="ticket blocked by the handoff loop guard")
+            raise ValueError(
+                f"Ticket {task.id} is blocked by the handoff loop guard "
+                f"({open_escalation.get('reason')}). Only {open_escalation.get('owner') or 'a person'} "
+                f"can hand it on now.")
+
+        # Idempotency: the same handoff delivered twice (a retried tool call, a
+        # replayed event) is one handoff. Counting it twice spends the loop
+        # budget on a duplicate, and logging it twice makes the board history
+        # say the ticket moved when it did not.
+        idem_key = handoff_idempotency_key(task.id, actor, assignee, comment,
+                                           explicit=payload.get("idempotency_key"))
+        seen_keys = list(metadata.get("handoff_keys") or [])
+        if idem_key in seen_keys and task.assignee == assignee:
+            append_event(runtime.logs_dir, "team.ticket.handoff.duplicate", status="ask", agent=actor,
+                         task_id=task.id, to=assignee, idempotency_key=idem_key)
+            return {"source": "capability.tickets", "ticket": task.id, "assignee": task.assignee,
+                    "lane": task.lane, "deduplicated": True, "idempotency_key": idem_key}
+
+        # Evidence rides on the handoff (branch, SHA, test run, QA verdict).
+        # Acceptance and overrides are the lead's to give; from anyone else
+        # they are dropped, not trusted.
+        incoming = payload.get("evidence")
+        if isinstance(incoming, dict) and actor != lead:
+            incoming = {k: v for k, v in incoming.items() if k not in {"lead_acceptance", "override"}}
+        if incoming:
+            metadata["evidence"] = merge_evidence(metadata.get("evidence"), incoming, actor=actor)
+            append_event(runtime.logs_dir, "ticket.evidence.recorded", agent=actor, task_id=task.id,
+                         fields=sorted(incoming) if isinstance(incoming, dict) else [])
+
         # Before deriving anything, ask whether this handoff is the next lap of a
         # loop. `bounces` cannot answer that — every handoff resets it (below) —
         # so pairs are counted separately. See handoff_loop for what this costs
         # when it is missing.
-        from jigga.runtime.decompose import _lead_of
-        from jigga.runtime.handoff_loop import evaluate_handoff_loop, pair_key
-
-        loop_counts = dict((task.metadata or {}).get("handoff_pairs") or {})
-        escalated = list((task.metadata or {}).get("handoff_escalations") or [])
+        pair_limit, total_limit = handoff_limits(runtime.home, team)
+        loop_counts = dict(metadata.get("handoff_pairs") or {})
+        escalated = list(metadata.get("handoff_escalations") or [])
+        total = int(metadata.get("handoff_count") or 0) + 1
         verdict = evaluate_handoff_loop(loop_counts, escalated, actor, assignee,
-                                        lead=_lead_of(team))
+                                        lead=lead, limit=pair_limit, total=total, total_limit=total_limit)
         key = pair_key(actor, assignee)
         loop_counts[key] = int(loop_counts.get(key) or 0) + 1
+        metadata["handoff_pairs"] = loop_counts
+        metadata["handoff_count"] = total
+        metadata["handoff_keys"] = [*seen_keys, idem_key][-50:]
+
+        def _escalation(status: str, owner: str | None, reason: str) -> dict[str, Any]:
+            return {
+                "open": True, "status": status, "owner": owner, "reason": reason,
+                "pair": key, "handoffs": total, "from": actor, "requested_to": assignee,
+                "last_evidence": metadata.get("evidence") or None, "last_comment": comment,
+                "at": now_iso(),
+                "next_action": (f"{owner} decides: hand the ticket to one agent with a clear "
+                                f"instruction, or close it with an override." if status == "escalated"
+                                else "A person must unblock this ticket: fix what the agents could not "
+                                     "agree on, then hand it on with `tickets.handoff`."),
+            }
 
         if verdict.block:
-            metadata = dict(task.metadata or {})
-            metadata["handoff_pairs"] = loop_counts
+            metadata["escalation"] = _escalation("blocked", lead, verdict.reason or "handoff loop")
             blocked = update_task(tasks_dir, task_id, state="blocked", metadata=metadata)
             append_event(runtime.logs_dir, "ticket.handoff.loop", status="error",
                          agent=actor, task_id=task.id, to=assignee, reason=verdict.reason)
+            append_event(runtime.logs_dir, "ticket.qa_loop.blocked", status="error", agent=actor,
+                         task_id=task.id, owner=lead, handoffs=total, pair=key,
+                         next_action=metadata["escalation"]["next_action"])
             return {"source": "capability.tickets", "ticket": task.id,
                     "assignee": blocked.assignee, "lane": blocked.lane,
-                    "blocked": True, "reason": verdict.reason}
+                    "blocked": True, "reason": verdict.reason,
+                    "escalation": metadata["escalation"]}
 
-        if verdict.redirect_to:
+        escalating = bool(verdict.redirect_to)
+        if escalating:
             append_event(runtime.logs_dir, "ticket.handoff.loop", status="ask",
                          agent=actor, task_id=task.id, to=assignee,
                          redirected_to=verdict.redirect_to, reason=verdict.reason)
             escalated.append(key)
             assignee = verdict.redirect_to
             comment = f"{comment}\n\n{verdict.reason}" if comment else verdict.reason
+            metadata["escalation"] = _escalation("escalated", assignee, verdict.reason or "handoff loop")
+            append_event(runtime.logs_dir, "ticket.qa_loop.escalated", status="ask", agent=actor,
+                         task_id=task.id, owner=assignee, handoffs=total, pair=key,
+                         next_action=metadata["escalation"]["next_action"])
+        elif (metadata.get("escalation") or {}).get("open") and actor == (metadata["escalation"].get("owner")):
+            # The owner of an open escalation handing the ticket on IS the ruling.
+            metadata["escalation"] = {**metadata["escalation"], "open": False,
+                                      "resolved_by": actor, "resolved_at": now_iso(),
+                                      "resolution": f"handed to {assignee}"}
 
-        lane = derive_lane(team, actor, assignee)
-        if lane is None:
+        # An escalation is not a transition rule. Deriving a lane for "loop
+        # redirected to the lead" matched the test→lead rule and dropped a ticket
+        # QA had just FAILED into the QA-passed lane, one `tickets.close` away
+        # from `completed`. An escalated ticket keeps its lane.
+        lane = None if escalating else derive_lane(team, actor, assignee)
+        if lane is None and not escalating:
             # No rule covers this transition. Leave the lane where it is and say
             # so — guessing a destination would put the board somewhere nobody
             # asked for, and silence is what made earlier losses invisible.
@@ -483,17 +571,20 @@ def _tickets_handler(
         # history stayed permanently one non-handoff run away from blocked,
         # recoverable only by hand-editing its JSON. A ticket that just found an
         # owner is not looping, so the count starts over.
-        metadata = dict(task.metadata or {})
         metadata["bounces"] = 0
-        metadata["handoff_pairs"] = loop_counts
         if escalated:
             metadata["handoff_escalations"] = escalated
         updated = update_task(tasks_dir, task_id, assignee=assignee, state="pending",
                               metadata=metadata, **({"lane": lane} if lane else {}))
         append_event(runtime.logs_dir, "team.ticket.handoff", agent=actor, task_id=task.id,
-                     to=assignee, lane=updated.lane, comment=comment)
-        return {"source": "capability.tickets", "ticket": task.id, "assignee": assignee,
-                "lane": updated.lane, "lane_derived": lane is not None, "comment": comment}
+                     to=assignee, lane=updated.lane, comment=comment, escalated=escalating,
+                     handoff_count=total, idempotency_key=idem_key)
+        result = {"source": "capability.tickets", "ticket": task.id, "assignee": assignee,
+                  "lane": updated.lane, "lane_derived": lane is not None, "comment": comment,
+                  "idempotency_key": idem_key}
+        if escalating:
+            result["escalation"] = metadata["escalation"]
+        return result
 
     # Same dispatch trap as tickets.handoff above: a dispatcher-routed call
     # carries "tickets.close" on the step, not in the payload's "action" field.
@@ -515,6 +606,14 @@ def _tickets_handler(
             raise ValueError(f"Ticket not found: {task_id}")
         _team_id, team = team_for_task(teams_dir, task)
 
+        # Idempotent: closing a closed ticket is a no-op, not an error that
+        # makes the caller retry, and not a second `closed` event.
+        if task.lane == "done" and task.state == "completed":
+            append_event(runtime.logs_dir, "team.ticket.close.duplicate", status="ask", agent=actor,
+                         task_id=task.id)
+            return {"source": "capability.tickets", "ticket": task.id, "lane": "done",
+                    "state": "completed", "already_closed": True}
+
         # Closing is what makes a ticket complete, so it is the one action that
         # must not be reachable by accident: the lead owns it, and only from the
         # lane that means QA has passed.
@@ -532,9 +631,41 @@ def _tickets_handler(
                          task_id=task.id, reason=f"lane={task.lane!r}, expected {expected!r}")
             raise ValueError(f"A ticket closes from {expected!r}, not {task.lane!r}.")
 
-        updated = update_task(tasks_dir, task_id, lane="done", state="completed")
+        # Evidence gate. Merge what the lead supplies, stamp the lead's own
+        # acceptance (closing IS accepting), and validate. Anything missing
+        # leaves the ticket where it is, records the verdict on it, and
+        # refuses — INCOMPLETE, never COMPLETE.
+        from jigga.runtime.completion import CompletionEvidenceError, check_completion, merge_evidence
+
+        metadata = dict(task.metadata or {})
+        escalation = metadata.get("escalation") or {}
+        override = (payload.get("evidence") or {}).get("override") if isinstance(payload.get("evidence"), dict) else None
+        if escalation.get("open") and not override:
+            append_event(runtime.logs_dir, "ticket.close.refused", status="deny", agent=actor,
+                         task_id=task.id, reason="open escalation")
+            raise ValueError(
+                f"Ticket {task.id} has an open {escalation.get('status')} escalation "
+                f"({escalation.get('reason')}). Resolve it with tickets.handoff, or close with "
+                f"evidence.override {{reason: ...}}.")
+        evidence = merge_evidence(metadata.get("evidence"), payload.get("evidence"), actor=actor)
+        if not isinstance(evidence.get("lead_acceptance"), dict):
+            evidence["lead_acceptance"] = {"by": actor, "at": now_iso()}
+        metadata["evidence"] = evidence
+        probe = Task.from_dict({**task.to_dict(), "metadata": metadata})
+        verdict = check_completion(probe, teams_dir)
+        metadata["completion"] = {"status": "complete" if verdict.ok else "incomplete",
+                                  "missing": verdict.missing, "checked_at": now_iso(),
+                                  "checked_by": actor, "required": verdict.required}
+        if not verdict.ok:
+            update_task(tasks_dir, task_id, metadata=metadata)   # persist the verdict first
+            append_event(runtime.logs_dir, "ticket.evidence.rejected", status="deny", agent=actor,
+                         task_id=task.id, missing=verdict.missing)
+            raise CompletionEvidenceError(task.id, verdict.missing)
+
+        updated = update_task(tasks_dir, task_id, lane="done", state="completed", metadata=metadata)
         append_event(runtime.logs_dir, "team.ticket.closed", agent=actor, task_id=task.id,
-                     comment=comment)
+                     comment=comment, evidence_required=verdict.required,
+                     pr_url=evidence.get("pr_url"), commit_sha=evidence.get("commit_sha"))
         # This action is a THIRD writer of a terminal state, outside any run's
         # outcome hook — which only ever sees the run's own ticket. A story
         # closed here left its epic asleep unless the closed child happened to
@@ -833,7 +964,12 @@ def _draft_with_model_handler(
     )
     result = call_model(runtime.home, runtime.logs_dir, request)
     if result.status != "ok":
-        raise RuntimeError(f"draft_with_model step {step.id!r} failed: {result.error}")
+        # Typed, not RuntimeError: the workflow engine classifies on the
+        # category (rate_limit → retry with backoff; auth → stop) and reads the
+        # provider's Retry-After off the exception.
+        from jigga.runtime.model_router import error_from_result
+
+        raise error_from_result(result, context=f"draft_with_model step {step.id!r} failed")
     if not names:
         return result.content
     parsed = _parse_contract(result.content, names, step.id)

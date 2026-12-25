@@ -24,6 +24,7 @@ the media drivers parity work.
 
 from __future__ import annotations
 
+import random
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -39,10 +40,23 @@ from jigga.runtime.channels import ADAPTERS, owner_conversation
 from jigga.runtime.dispatcher import RuntimeContext, execute_step, register_outputs, seed_trigger_outputs
 from jigga.runtime.memory import build_context_package, write_memory_result
 from jigga.runtime.notifications import NotificationRequest, delivery_mode, send_notification
+from jigga.runtime import failures as _failures
+from jigga.runtime import state_machine
 
 NODE_TYPES = {"tool", "llm", "media", "human_approval", "writeback"}
 EDGE_ON = {"success", "error", "always"}
 _TERMINAL = {"done", "failed", "skipped"}
+# Bounded history of failures kept on the run record itself (the event log has
+# all of them); enough to read a retry sequence without opening the log.
+MAX_RECORDED_FAILURES = 50
+
+
+def _utcnow() -> datetime:
+    """The engine's clock — one seam for tests that need retries to come due."""
+    return datetime.now(timezone.utc)
+
+
+_rand = random.random  # jitter source; tests pin it
 # Per-advance node budget: bounds a tick's work so one sprawling run can't
 # monopolize the supervisor heartbeat.
 DEFAULT_MAX_NODES_PER_ADVANCE = 10
@@ -60,10 +74,16 @@ def _edges(workflow: WorkflowConfig) -> list[dict[str, str]]:
     """Normalized edges: {"from", "to", "on"} with `on` defaulted to success."""
     normalized = []
     for edge in workflow.edges:
+        # YAML 1.1 (PyYAML) reads an unquoted `on:` key as the boolean True, so
+        # `{from: a, to: b, on: error}` arrives as `{True: "error"}`. Reading
+        # only the string key silently turned every error/always edge into a
+        # success edge: an error handler that ran on success, and a failure
+        # that nothing handled.
+        on = edge.get("on", edge.get(True, "success"))
         normalized.append({
             "from": str(edge.get("from", "")),
             "to": str(edge.get("to", "")),
-            "on": str(edge.get("on", "success")),
+            "on": str(on),
         })
     return normalized
 
@@ -492,8 +512,10 @@ def _execute_node(
     from jigga.runtime.dispatcher import resolve_value
 
     state = record["nodes"][node.id]
+    state_machine.check("node", state.get("status"), "running")
     state["status"] = "running"
     state["started_at"] = now_iso()
+    state["attempts"] = int(state.get("attempts") or 0) + 1
     append_event(paths.logs, "workflow.node.started", workflow=record["workflow_id"], run_id=record["id"],
                  node=node.id, type=node.type)
     try:
@@ -532,23 +554,83 @@ def _execute_node(
                 paths.logs, record["workflow_id"], record["id"],
             )
     except Exception as exc:  # noqa: BLE001 — a node fault fails the node (error edges may handle it), never the runner
-        from jigga.runtime.model_router import error_category
-
-        state["status"] = "failed"
-        state["error"] = str(exc)
-        # Assertion 12: a failed node must say what *kind* of failure it was.
-        # "unknown" on an auth failure is itself the bug.
-        state["error_category"] = error_category(exc)
-        state["completed_at"] = now_iso()
-        append_event(paths.logs, "workflow.node.failed", status="failed", workflow=record["workflow_id"],
-                     run_id=record["id"], node=node.id, error=str(exc),
-                     error_category=state["error_category"])
+        _node_failed(paths, record, node, exc)
+        return
+    if state.get("status") != "running":
+        # Something else already resolved this node (a concurrent advance, a
+        # human). A late success must not overwrite a recorded failure.
+        append_event(paths.logs, "workflow.node.late_result_ignored", status="ask",
+                     workflow=record["workflow_id"], run_id=record["id"], node=node.id,
+                     current=state.get("status"))
         return
     state["status"] = "done"
     state["completed_at"] = now_iso()
     register_outputs(record["outputs"], node, output)
     append_event(paths.logs, "workflow.node.completed", workflow=record["workflow_id"], run_id=record["id"],
                  node=node.id)
+
+
+def _node_failed(paths: JiggaPaths, record: dict[str, Any], node: WorkflowNode, exc: BaseException) -> None:
+    """Classify a node fault, persist it on the record, and either schedule a
+    bounded retry (`retry_wait`) or fail the node for good.
+
+    The caller saves the record right after; the event is written here only
+    after the record carries the failure, so nothing announces a failure the
+    run file doesn't know about."""
+    from jigga.runtime.model_router import error_category
+
+    state = record["nodes"][node.id]
+    attempt = int(state.get("attempts") or 1)
+    failure = _failures.build_failure(
+        exc, component=f"workflow.node.{node.type}", run_id=record["id"],
+        ticket_id=(record.get("trigger") or {}).get("ticket") or (record.get("trigger") or {}).get("task_id"),
+        node=node.id, attempt=attempt,
+        policy=_failures.retry_policy(paths.home), rand=_rand, now=_utcnow(),
+    )
+    # The run's own trace is the correlation id people are given; a heartbeat
+    # advance outside that context must not record a failure without it.
+    failure.trace_id = record.get("trace_id") or failure.trace_id
+    failure_dict = failure.to_dict()
+    _record_failure(record, failure_dict)
+    state["error"] = _failures.scrub(exc)
+    # Assertion 12: a failed node must say what *kind* of failure it was.
+    # "unknown" on an auth failure is itself the bug.
+    state["error_category"] = error_category(exc)
+    state["failure"] = failure_dict
+    common = dict(workflow=record["workflow_id"], run_id=record["id"], node=node.id,
+                  code=failure.code, error_category=state["error_category"], attempt=attempt,
+                  max_attempts=failure.max_attempts, provider=failure.provider)
+    if failure.next_retry_at:
+        state_machine.check("node", state["status"], "retry_wait")
+        state["status"] = "retry_wait"
+        state["next_retry_at"] = failure.next_retry_at
+        _save(paths, record)
+        append_event(paths.logs, "workflow.node.retry_scheduled", status="error",
+                     next_retry_at=failure.next_retry_at,
+                     retry_after_seconds=failure.retry_after_seconds, error=state["error"], **common)
+        return
+    state_machine.check("node", state["status"], "failed")
+    state["status"] = "failed"
+    state.pop("next_retry_at", None)
+    state["completed_at"] = now_iso()
+    _save(paths, record)
+    if failure.code == _failures.RETRIES_EXHAUSTED:
+        append_event(paths.logs, "workflow.node.retry_exhausted", status="failed", **common)
+    append_event(paths.logs, "workflow.node.failed", status="failed", error=state["error"], **common)
+
+
+def _release_due_retries(paths: JiggaPaths, record: dict[str, Any]) -> bool:
+    """Move every `retry_wait` node whose backoff has elapsed back to `pending`."""
+    released = False
+    now = _utcnow()
+    for node_id, state in record["nodes"].items():
+        if state.get("status") == "retry_wait" and _failures.is_due(state.get("next_retry_at"), now=now):
+            state_machine.check("node", "retry_wait", "pending")
+            state["status"] = "pending"
+            append_event(paths.logs, "workflow.node.retry_due", workflow=record["workflow_id"],
+                         run_id=record["id"], node=node_id, attempt=int(state.get("attempts") or 0) + 1)
+            released = True
+    return released
 
 
 def _node_gate(node: WorkflowNode, agents: dict[str, AgentConfig], default_mode: str,
@@ -586,14 +668,15 @@ def advance_run(
                      run_id=record["id"], error="workflow config removed")
         return record
     agents = load_agents(paths.agents)
-    registry = CapabilityRegistry.load(
-        user_capabilities=paths.capabilities,
-        project_capabilities=project_capabilities,
-        approvals_dir=paths.policies,
-    )
+    registry = _registry(paths, project_capabilities)
     default_mode = default_permission_mode(paths.home)
     nodes = {node.id: node for node in workflow.nodes}
     executed = 0
+
+    # Retry backoffs that have elapsed go back to `pending`; the sweep below
+    # picks them up like any other ready node.
+    if _release_due_retries(paths, record):
+        _save(paths, record)
 
     # Parked nodes first: consume any approve/deny that arrived since last tick.
     for node_id, state in record["nodes"].items():
@@ -632,6 +715,13 @@ def advance_run(
         if newly_skipped:
             _save(paths, record)
         if not ready:
+            # A skip can make the next node skippable, so keep sweeping while
+            # skips are still propagating. Breaking on the first empty `ready`
+            # left a failed run reporting `running` with downstream nodes
+            # `pending` until later supervisor ticks happened to finish the
+            # sweep — the state `team.run` returned in trace_ac4c635ce213.
+            if newly_skipped:
+                continue
             break
         for node_id in ready:
             if executed >= max_nodes:
@@ -648,12 +738,24 @@ def advance_run(
             else:
                 gate = _node_gate(node, agents, default_mode, registry)
                 if gate["status"] == "blocked":
-                    record["nodes"][node_id]["status"] = "failed"
-                    record["nodes"][node_id]["error"] = gate.get("reason") or "blocked by policy"
-                    record["nodes"][node_id]["completed_at"] = now_iso()
+                    reason = gate.get("reason") or "blocked by policy"
+                    code = (_failures.CAPABILITY_MISSING
+                            if gate.get("permission") in {"tools.grant", "capability.available"}
+                            else _failures.POLICY_DENIED)
+                    node_state = record["nodes"][node_id]
+                    node_state["status"] = "failed"
+                    node_state["error"] = reason
+                    node_state["completed_at"] = now_iso()
+                    node_state["failure"] = {
+                        "code": code, "component": "workflow.policy", "retryable": False,
+                        "node": node_id, "run_id": record["id"], "trace_id": current_trace_id(),
+                        "message": _failures.SAFE_MESSAGES[code], "detail": reason,
+                        "created_at": now_iso(), "next_action": reason}
+                    _record_failure(record, node_state["failure"])
+                    _save(paths, record)
                     append_event(paths.logs, "workflow.node.failed", status="failed",
                                  workflow=record["workflow_id"], run_id=record["id"], node=node_id,
-                                 error=record["nodes"][node_id]["error"])
+                                 error=reason, code=code)
                 elif gate["status"] == "needs_approval":
                     _park_for_approval(paths, record, node, gate.get("reason") or f"node {node.id}")
                 elif gate["status"] == "skipped":  # optional node whose agent isn't installed
@@ -669,17 +771,30 @@ def advance_run(
     return record
 
 
+def _set_run_status(record: dict[str, Any], status: str) -> None:
+    state_machine.check("run", record.get("status"), status)
+    record["status"] = status
+
+
 def _finalize(paths: JiggaPaths, workflow: WorkflowConfig, record: dict[str, Any]) -> None:
+    if record.get("status") in state_machine.RUN_TERMINAL:
+        # Terminal is terminal: nothing that happens after a run failed (or
+        # completed) may rewrite its verdict.
+        append_event(paths.logs, "workflow.run.transition_refused", status="ask",
+                     workflow=record["workflow_id"], run_id=record["id"], current=record["status"])
+        return
     statuses = {node_id: state["status"] for node_id, state in record["nodes"].items()}
     if any(status == "awaiting_approval" for status in statuses.values()):
         if record["status"] != "awaiting_approval":
-            record["status"] = "awaiting_approval"
+            _set_run_status(record, "awaiting_approval")
             append_event(paths.logs, "workflow.run.awaiting_approval", status="ask",
                          workflow=record["workflow_id"], run_id=record["id"])
         _save(paths, record)
         return
     if any(status not in _TERMINAL for status in statuses.values()):
-        record["status"] = "running"  # budget ran out mid-graph; next advance continues
+        # Budget ran out mid-graph, or a node is waiting out a retry backoff;
+        # the next advance continues.
+        _set_run_status(record, "running")
         _save(paths, record)
         return
     # All nodes terminal. A failure is "handled" when a fired error/always edge
@@ -692,12 +807,38 @@ def _finalize(paths: JiggaPaths, workflow: WorkflowConfig, record: dict[str, Any
         and not (node_id in nodes and nodes[node_id].optional)
         and not any(edge["from"] == node_id and _edge_fired(edge, "failed") for edge in edges)
     ]
-    record["status"] = "failed" if unhandled else "completed"
+    exhausted = [node_id for node_id in unhandled
+                 if (record["nodes"][node_id].get("failure") or {}).get("code") == _failures.RETRIES_EXHAUSTED]
+    if unhandled and len(exhausted) == len(unhandled):
+        # Every unhandled failure was a temporary one that ran out of retries:
+        # BLOCKED with a checkpoint, not FAILED — completed nodes keep their
+        # outputs and `resume_run` picks up from the stuck node.
+        _set_run_status(record, "blocked")
+        record["error"] = f"retries exhausted: {', '.join(exhausted)}"
+        last = record["nodes"][exhausted[0]].get("failure") or {}
+        record["blocked"] = {
+            "code": _failures.RETRIES_EXHAUSTED, "workflow_id": record["workflow_id"],
+            "run_id": record["id"], "trace_id": record.get("trace_id"), "failed_step": exhausted[0],
+            "agent_id": (nodes.get(exhausted[0]).agent if nodes.get(exhausted[0]) else None),
+            "checkpoint": {"done": [n for n, s in statuses.items() if s == "done"],
+                           "resume_from": exhausted},
+            "last_failure": last, "blocked_at": now_iso(),
+            "next_action": f"Resume with `jigga workflow resume {record['id']}` once "
+                           f"{last.get('provider') or 'the provider'} recovers.",
+        }
+        _save(paths, record)
+        append_event(paths.logs, "workflow.run.blocked", status="blocked", workflow=record["workflow_id"],
+                     run_id=record["id"], code=_failures.RETRIES_EXHAUSTED, nodes=exhausted,
+                     next_action=record["blocked"]["next_action"])
+        return
+    _set_run_status(record, "failed" if unhandled else "completed")
     record["completed_at"] = now_iso()
     if unhandled:
         record["error"] = f"unhandled node failure: {', '.join(unhandled)}"
+        _save(paths, record)
         append_event(paths.logs, "workflow.run.failed", status="failed", workflow=record["workflow_id"],
                      run_id=record["id"], nodes=unhandled)
+        return
     else:
         memory_artifact = None
         if workflow.memory.get("write_summary") or workflow.memory.get("write_raw"):
@@ -713,6 +854,66 @@ def _finalize(paths: JiggaPaths, workflow: WorkflowConfig, record: dict[str, Any
     _save(paths, record)
 
 
+def _registry(paths: JiggaPaths, project_capabilities: Path | None = None) -> CapabilityRegistry:
+    return CapabilityRegistry.load(
+        user_capabilities=paths.capabilities,
+        project_capabilities=project_capabilities,
+        approvals_dir=paths.policies,
+    )
+
+
+def preflight_blocked_detail(record: dict[str, Any], preflight: dict[str, Any]) -> dict[str, Any]:
+    """The structured BLOCKED result for a run that failed preflight."""
+    first = preflight["violations"][0]
+    missing = sorted({action for v in preflight["violations"] for action in v.get("missing") or []})
+    return {
+        "code": first["code"],
+        "workflow_id": record["workflow_id"],
+        "run_id": record["id"],
+        "trace_id": record.get("trace_id"),
+        "agent_id": first.get("agent"),
+        "missing_capabilities": missing,
+        "failed_step": first["step"],
+        "reason": first["reason"],
+        "remediation": first["remediation"],
+        "violations": preflight["violations"],
+        "blocked_at": now_iso(),
+        "next_action": f"{first['remediation']} Resume with `jigga workflow resume {record['id']}`.",
+    }
+
+
+def _block_on_preflight(paths: JiggaPaths, record: dict[str, Any], preflight: dict[str, Any]) -> dict[str, Any]:
+    """Persist a BLOCKED run without executing a single node."""
+    state_machine.check("run", record.get("status"), "blocked")
+    detail = preflight_blocked_detail(record, preflight)
+    record["status"] = "blocked"
+    record["blocked"] = detail
+    record["preflight"] = preflight
+    record["error"] = f"preflight: {detail['reason']}"
+    _record_failure(record, {"code": detail["code"], "component": "workflow.preflight",
+                             "retryable": False, "node": detail["failed_step"],
+                             "trace_id": detail["trace_id"], "run_id": record["id"],
+                             "message": _failures.SAFE_MESSAGES.get(detail["code"], detail["reason"]),
+                             "detail": detail["reason"], "created_at": detail["blocked_at"],
+                             "next_action": detail["next_action"]})
+    # Persist first, then announce: an event pointing at a run that isn't on
+    # disk yet is a correlation id that leads nowhere.
+    _save(paths, record)
+    append_event(paths.logs, "workflow.preflight.rejected", status="blocked",
+                 workflow=record["workflow_id"], run_id=record["id"], agent=detail["agent_id"],
+                 missing_capabilities=detail["missing_capabilities"], step=detail["failed_step"],
+                 code=detail["code"], remediation=detail["remediation"])
+    append_event(paths.logs, "workflow.run.blocked", status="blocked", workflow=record["workflow_id"],
+                 run_id=record["id"], code=detail["code"], step=detail["failed_step"])
+    return record
+
+
+def _record_failure(record: dict[str, Any], failure: dict[str, Any]) -> None:
+    history = record.setdefault("failures", [])
+    history.append(failure)
+    del history[:-MAX_RECORDED_FAILURES]
+
+
 def run_workflow_v2(
     paths: JiggaPaths,
     workflow: WorkflowConfig,
@@ -721,11 +922,78 @@ def run_workflow_v2(
     trigger: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Start a v2 run and advance it as far as it will go right now. Returns the
-    persisted record — status `completed`, `failed`, or `awaiting_approval`
-    (parked; the supervisor heartbeat resumes it after `approve <code>`)."""
+    persisted record — status `completed`, `failed`, `awaiting_approval`
+    (parked; the supervisor heartbeat resumes it after `approve <code>`),
+    `running` (a node is waiting out a retry backoff), or `blocked` (preflight
+    found a node that cannot run; nothing executed)."""
+    from jigga.runtime.preflight import preflight_workflow
+
     record = start_run(paths, workflow, trigger=trigger)
+    preflight = preflight_workflow(workflow, load_agents(paths.agents),
+                                   _registry(paths, project_capabilities), trigger=trigger)
+    if not preflight["ok"]:
+        return _block_on_preflight(paths, record, preflight)
+    if preflight["warnings"]:
+        record["preflight"] = preflight
+        append_event(paths.logs, "workflow.preflight.warning", status="ask", workflow=workflow.id,
+                     run_id=record["id"], warnings=preflight["warnings"])
     # No budget on the synchronous first pass: `jigga workflow run` should
     # finish an approval-free workflow in one call, like the v1 runner.
+    return advance_run(paths, record, project_capabilities=project_capabilities, max_nodes=10_000)
+
+
+def resume_run(
+    paths: JiggaPaths,
+    run_id: str,
+    *,
+    project_capabilities: Path | None = None,
+) -> dict[str, Any]:
+    """Resume a run from its checkpoint.
+
+    - `running` / `awaiting_approval`: just advance (the old `workflow resume`).
+    - `blocked` by preflight: re-check; still missing → stays blocked with the
+      fresh verdict; fixed → runs from the start.
+    - `blocked` by exhausted retries: the exhausted nodes (and anything skipped
+      behind them) go back to `pending` with a fresh retry budget; completed
+      nodes and their outputs are kept.
+    - `completed` / `failed`: refused — a terminal verdict is not reopened.
+    """
+    from jigga.runtime.preflight import preflight_workflow
+
+    record = load_run(paths, run_id)
+    if record is None:
+        raise ValueError(f"Run not found: {run_id}")
+    status = record.get("status")
+    if status in state_machine.RUN_TERMINAL:
+        raise ValueError(f"Run {run_id} is {status}; a finished run is not reopened. Start a new run.")
+    if status != "blocked":
+        return advance_run(paths, record, project_capabilities=project_capabilities)
+    workflow = load_workflows(paths.workflows).get(record["workflow_id"])
+    if workflow is None:
+        raise ValueError(f"Workflow config removed: {record['workflow_id']}")
+    preflight = preflight_workflow(workflow, load_agents(paths.agents),
+                                   _registry(paths, project_capabilities), trigger=record.get("trigger"))
+    if not preflight["ok"]:
+        record["preflight"] = preflight
+        record["blocked"] = preflight_blocked_detail(record, preflight)
+        _save(paths, record)
+        append_event(paths.logs, "workflow.resume.refused", status="blocked", workflow=record["workflow_id"],
+                     run_id=run_id, missing_capabilities=record["blocked"]["missing_capabilities"])
+        return record
+    for state in record["nodes"].values():
+        code = (state.get("failure") or {}).get("code")
+        if state.get("status") == "skipped" or (state.get("status") == "failed"
+                                                  and code == _failures.RETRIES_EXHAUSTED):
+            for key in ("error", "error_category", "failure", "completed_at", "next_retry_at"):
+                state.pop(key, None)
+            state["status"] = "pending"
+            state["attempts"] = 0
+    _set_run_status(record, "running")
+    record["resumed_from"] = record.pop("blocked", None)
+    record.pop("error", None)
+    record["preflight"] = preflight
+    _save(paths, record)
+    append_event(paths.logs, "workflow.run.resumed", workflow=record["workflow_id"], run_id=run_id)
     return advance_run(paths, record, project_capabilities=project_capabilities, max_nodes=10_000)
 
 

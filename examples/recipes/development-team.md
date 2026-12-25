@@ -46,6 +46,13 @@ policies:
       - open_pull_request
       - force_push
       - deploy
+  # A ticket on this board is complete only with evidence: branch + pushed
+  # commit SHA, the test command and its result, a QA pass with evidence, the
+  # PR URL, and the lead's acceptance (tickets.close stamps it). Supplied as
+  # `evidence: {...}` on tickets.handoff / tickets.close; see
+  # jigga/runtime/completion.py.
+  completion:
+    require_evidence: true
 default_workflows:
   - ship_a_change
 agents:
@@ -103,6 +110,10 @@ agents:
         - filesystem.search_files
         - memory.search
         - memory.remember
+        # `ship_a_change` runs an `llm` node as this agent; llm nodes are
+        # `draft_with_model` calls, and without the grant the workflow is
+        # refused at preflight (trace_ac4c635ce213). Model-only, no side effects.
+        - draft_with_model
         - task.assign
       cronJobs:
         - id: work
@@ -165,6 +176,10 @@ agents:
         - filesystem.search_files
         - memory.search
         - memory.remember
+        # `ship_a_change` runs an `llm` node as this agent; llm nodes are
+        # `draft_with_model` calls, and without the grant the workflow is
+        # refused at preflight (trace_ac4c635ce213). Model-only, no side effects.
+        - draft_with_model
         - task.assign
       cronJobs:
         - id: qa
@@ -188,6 +203,14 @@ workflows:
     status: draft
     trigger:
       manual: true
+    # The ticket this run ships. Required: a code-change workflow with no ticket
+    # has nothing to summarize, and is refused at preflight rather than letting
+    # dev and QA bounce an empty task (`jigga workflow run ship_a_change --ticket <id>`;
+    # `team.run` passes its coordination ticket automatically).
+    inputs:
+      ticket:
+        required: true
+        description: Ticket id of the change being shipped.
     nodes:
       - id: summarize_change
         type: llm
@@ -196,6 +219,9 @@ workflows:
           prompt: >-
             Summarize the change on this ticket: what changed, why, and how a reviewer
             verifies it. Be specific about files and commands.
+          # A whole-value reference (the resolver does not interpolate inside a
+          # longer string); draft_with_model renders it as a labelled section.
+          ticket: "${trigger.ticket}"
         output_fields:
           - {name: summary, type: text, description: the change summary}
           - {name: verification, type: text, description: how to verify it}
@@ -204,7 +230,8 @@ workflows:
         type: llm
         agent: "{{teamId}}-test"
         input:
-          prompt: "Given this change and its verification steps, does it pass QA? ${change_summary}"
+          prompt: "Given this change and its verification steps, does it pass QA?"
+          change: "${change_summary}"
         output_fields:
           - {name: verdict, type: text, description: PASS or FAIL with evidence}
         output: qa
@@ -212,11 +239,14 @@ workflows:
         type: human_approval
         input:
           prompt: "QA said: ${qa}. Open the PR?"
+      # Writeback is confined to workspaces/ and reads `value`/`source`; the old
+      # `content:` + `notes/status.md` failed this node on every run, AFTER the
+      # human had approved — the workflow could never complete.
       - id: record
         type: writeback
         input:
-          content: "${change_summary}\n\nQA: ${qa}"
-          path: notes/status.md
+          value: "${change_summary}"
+          path: "workspaces/{{teamId}}/notes/last-shipped-change.md"
     edges:
       - {from: summarize_change, to: qa_verdict, on: success}
       - {from: qa_verdict, to: approve_pr, on: success}

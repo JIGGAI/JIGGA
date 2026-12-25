@@ -32,12 +32,57 @@ and the audit trail already holds the full history for anyone reading it back.
 
 from __future__ import annotations
 
+import hashlib
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 # Handoffs, not round trips: a round trip is two. Six lets a genuine
 # fix-review-fix-review exchange finish, and stops the third fruitless lap.
 MAX_PAIR_HANDOFFS = 6
+# Across ALL pairs. The pair counter cannot see a three-agent cycle
+# (dev → test → devops → dev …) — each pair stays under its limit forever.
+MAX_TICKET_HANDOFFS = 24
+
+
+def handoff_limits(home: Path | None, team: Any = None) -> tuple[int, int]:
+    """(pair limit, total limit). Configurable, most specific wins:
+    team `policies.tickets.{max_pair_handoffs,max_handoffs}`, then config.yaml
+    `tickets.{max_pair_handoffs,max_handoffs}`, then the defaults. A value
+    that isn't a positive integer is ignored — a typo must not disable the guard."""
+    sources: list[dict[str, Any]] = []
+    team_policy = ((getattr(team, "policies", None) or {}).get("tickets") or {}) if team is not None else {}
+    sources.append(team_policy if isinstance(team_policy, dict) else {})
+    if home is not None:
+        try:
+            from jigga.core.config import load_runtime_config
+
+            runtime = load_runtime_config(home).get("tickets") or {}
+            sources.append(runtime if isinstance(runtime, dict) else {})
+        except Exception:  # noqa: BLE001 — unreadable config falls back to the defaults
+            pass
+
+    def _pick(key: str, default: int) -> int:
+        for source in sources:
+            try:
+                value = int(source.get(key))
+            except (TypeError, ValueError):
+                continue
+            if value > 0:
+                return value
+        return default
+
+    return _pick("max_pair_handoffs", MAX_PAIR_HANDOFFS), _pick("max_handoffs", MAX_TICKET_HANDOFFS)
+
+
+def handoff_idempotency_key(ticket: str, actor: str | None, assignee: str, comment: str | None,
+                            *, explicit: Any = None) -> str:
+    """A caller-supplied key wins; otherwise a digest of what makes two
+    handoffs the same handoff (ticket, from, to, comment)."""
+    if explicit:
+        return f"key:{str(explicit)[:120]}"
+    digest = hashlib.sha256("\x1f".join([ticket, actor or "", assignee, comment or ""]).encode()).hexdigest()
+    return f"auto:{digest[:24]}"
 
 
 def pair_key(one: str, other: str) -> str:
@@ -68,6 +113,8 @@ def evaluate_handoff_loop(
     *,
     lead: str | None,
     limit: int = MAX_PAIR_HANDOFFS,
+    total: int | None = None,
+    total_limit: int = MAX_TICKET_HANDOFFS,
 ) -> LoopVerdict:
     """Whether this handoff continues a loop, given what the ticket has seen.
 
@@ -77,6 +124,14 @@ def evaluate_handoff_loop(
     """
     if not actor or not assignee or actor == assignee:
         return LoopVerdict()
+
+    # The overall ceiling: however the agents are arranged, a ticket that has
+    # been handed on this many times is not converging. Blocked, not redirected
+    # — the lead has had every chance to see it go by.
+    if total is not None and total > max(1, int(total_limit)):
+        return LoopVerdict(block=True, reason=(
+            f"This ticket has been handed off {total} times (ceiling {total_limit}) without "
+            f"finishing; stopping the loop."))
 
     key = pair_key(actor, assignee)
     seen = int((counts or {}).get(key) or 0)
