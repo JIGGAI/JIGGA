@@ -20,6 +20,7 @@ def run_safe_process(
     artifacts_dir: Path,
     timeout_seconds: int = 30,
     apply: bool = False,
+    home: Path | None = None,
 ) -> dict[str, Any]:
     if not command:
         raise ValueError("command must not be empty")
@@ -55,12 +56,51 @@ def run_safe_process(
 
     # E2b: execute through the shared sandbox seam — restricted env always;
     # kernel-enforced fs/env bounds when `sandbox.backend: bwrap` is active.
-    from jigga.runtime.sandbox import SandboxSpec, run_sandboxed
+    # Under bwrap the repo containing cwd (its real gitdir, scoped) and a
+    # generated HOME are mounted; `git push` and granted `gh` calls are
+    # performed by JIGGA itself (git_access) so credentials never enter.
+    import shutil
 
-    completed = run_sandboxed(SandboxSpec(
-        command=command[0], args=list(command[1:]), cwd=Path(cwd),
-        timeout_seconds=timeout_seconds,
-    ))
+    from jigga.runtime import git_access
+    from jigga.runtime.sandbox import SandboxSpec, run_sandboxed, sandbox_backend
+
+    mounts: list[tuple[str, str, str]] = []
+    extra_env: dict[str, str] = {"GIT_TERMINAL_PROMPT": "0"}
+    sandbox_home: Path | None = None
+    if sandbox_backend(home) == "bwrap":
+        git_mounts, skipped = git_access.sandbox_git_mounts(agent, Path(cwd))
+        mounts += git_mounts
+        if skipped:
+            record["git_binds"] = skipped
+        sandbox_home = git_access.make_sandbox_home(git_access.GitPermissions.from_agent(agent))
+        mounts.append(("bind", str(sandbox_home), git_access.SANDBOX_HOME))
+        extra_env["HOME"] = git_access.SANDBOX_HOME
+
+    def _spec(argv: list[str]) -> SandboxSpec:
+        return SandboxSpec(command=argv[0], args=list(argv[1:]), cwd=Path(cwd),
+                           timeout_seconds=timeout_seconds, mounts=mounts, extra_env=extra_env)
+
+    def _run_in_sandbox(argv: list[str]):
+        return run_sandboxed(_spec(argv), home=home)
+
+    try:
+        kind = git_access.classify(command)
+        completed = None
+        if kind is not None:
+            try:
+                completed, details, _ = git_access.mediate(
+                    kind, agent, command, Path(cwd), _run_in_sandbox, timeout_seconds, home=home)
+            except (git_access.GitAccessError, PermissionError) as exc:
+                record.update({"status": "denied", "git": {"mediated": kind, "refused": str(exc)},
+                               "completed_at": now_iso()})
+                write_json(run_dir / "process.json", record)
+                raise ProcessPolicyError(str(exc)) from exc
+            record["git"] = details
+        if completed is None:
+            completed = _run_in_sandbox(command)
+    finally:
+        if sandbox_home is not None:
+            shutil.rmtree(sandbox_home, ignore_errors=True)
     (run_dir / "stdout.txt").write_text(completed.stdout, encoding="utf-8")
     (run_dir / "stderr.txt").write_text(completed.stderr, encoding="utf-8")
     record.update(

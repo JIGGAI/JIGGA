@@ -99,6 +99,12 @@ class SandboxSpec:
     # GOG_KEYRING_PASSWORD. Keep these to non-sensitive switches + secrets the
     # caller has already gated; they are written into the child's environment.
     extra_env: dict[str, str] = field(default_factory=dict)
+    # Ordered extra mount operations applied AFTER the default binds, so they
+    # can overlay them: ("bind"|"ro-bind", src, dest) or ("tmpfs", "", dest).
+    # Used by `git_access` to expose a repo's real gitdir read-write while
+    # pinning its `config`/`hooks` read-only and hiding sibling worktrees, and
+    # to mount a generated sandbox HOME. Missing bind sources are skipped.
+    mounts: list[tuple[str, str, str]] = field(default_factory=list)
 
 
 def build_restricted_env(
@@ -164,6 +170,11 @@ def bwrap_argv(spec: SandboxSpec, env: dict[str, str]) -> list[str]:
         if raw not in seen_rw and Path(path).exists():
             argv += ["--bind", raw, raw]
             seen_rw.add(raw)
+    for op, src, dest in spec.mounts:
+        if op == "tmpfs":
+            argv += ["--tmpfs", dest]
+        elif op in ("bind", "ro-bind") and Path(src).exists():
+            argv += [f"--{op}", src, dest]
     for key, value in sorted(env.items()):
         argv += ["--setenv", key, value]
     argv += ["--chdir", str(spec.cwd)]

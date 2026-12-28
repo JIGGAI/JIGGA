@@ -208,6 +208,29 @@ Levels:
 
 JIGGA should start with policy sandboxing and simple process/container isolation. MicroVMs can be a later hardening layer.
 
+### Git and GitHub inside the shell sandbox (`permissions.git`)
+
+With `sandbox.backend: bwrap`, `shell.run` (`jigga/runtime/git_access.py`) now does the following:
+
+- **Binds the repo containing cwd.** For a linked worktree, it binds the real gitdir and the common dir read-write and keeps `config`, `hooks` and `config.worktree` read-only. Sibling worktrees are hidden. The layout is read from `.git` files in Python, and a `.git` file that doesn't link back to this worktree gets no binds. Deny rules win.
+- **Generates a HOME** at `/tmp/.jigga-home` with a `.gitconfig`. The identity comes from `permissions.git.user` and defaults to `JIGGA <agent-id>`.
+- **Mediates `git push`.** JIGGA parses the push itself and refuses force, delete, mirror, tags, push options, other remotes and any destination outside `push_refs`. It resolves each source to a commit id inside the sandbox, then pushes `<sha>:<ref>` to the **pinned** `remote` from a fresh bare repo whose objects alternate to the agent's repo. That host-side git reads no repo, global or system config and runs no hooks. The token reaches it only as an env-scoped `http.<remote>.extraheader`.
+- **Mediates granted `gh` subcommands.** They run host-side in an empty dir with `GH_TOKEN` and `--repo` pinned. `--fill`, `--body-file`, `--web` and foreign `--repo` values are refused. A PR head must match `push_refs`.
+
+The credential never enters the sandbox, and all mediated output is redacted. An agent without `permissions.git` can't push at all. An agent without `credentials` plus `gh` gets no token for anything.
+
+```yaml
+permissions:
+  git:
+    remote: https://github.com/OWNER/REPO.git
+    push_refs: ["refs/heads/agents/*"]      # default
+    credentials: github_token_owner_repo    # secret name; also grant it under permissions.secrets.allow
+    gh: ["pr create", "pr view", "pr checks", "pr list"]   # optional, needs credentials
+    user: {name: "JIGGA engineering-team-dev", email: "bot@users.noreply.github.com"}
+```
+
+Fetch and pull run inside the sandbox **without** credentials, so they work for public remotes only.
+
 ## Default Security Posture
 
 Recommended defaults:
